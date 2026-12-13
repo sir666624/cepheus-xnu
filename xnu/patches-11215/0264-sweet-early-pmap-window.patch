@@ -1,0 +1,38 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: pre-map extra L1 blocks for early pmap_map_bd mappings
+
+xnu-11215 is built with ARM_LARGE_MEMORY=1 (the SWEET kernel links at
+0xfffffe0007004000).  In arm_vm_init() that path pre-allocates page tables
+only for the single L1 block containing dynamic_memory_begin.  Early fixed
+I/O mappings (pe_serial's 36 MiB sweet-fbcon mapping, GIC, CPU PIO) run before
+STARTUP_SUB_KMEM and therefore use pmap_map_bd(), which calls pmap_pte() and
+panics("pmap_map_bd") when a mapping crosses into the next L1 block.
+
+Reserve four additional L1 blocks (160 MiB total) for those early mappings.
+The cost is four 16 KiB L2 tables; later pmap_expand() still handles the rest
+of the address space normally.
+---
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 339c7e3..f0f0f0f 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2152,7 +2152,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	/*
+ 	 * dynamic mapped memory outside the VM allocator VA range required to bootstrap VM system
+ 	 * don't expect to exceed 64GB, no sense mapping any more space between here and the VM heap range
+ 	 */
+-	init_ptpages(cpu_tte, dynamic_memory_begin, ROUND_L1(dynamic_memory_begin), FALSE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	/*
++	 * Early fixed I/O mappings (notably the 36 MiB boot framebuffer) run
++	 * through pmap_map_bd() before STARTUP_SUB_KMEM and are not limited to
++	 * the L1 block containing dynamic_memory_begin.  Reserve four extra
++	 * blocks so pmap_pte() always finds an L2 table.
++	 */
++	init_ptpages(cpu_tte, dynamic_memory_begin,
++	    ROUND_L1(dynamic_memory_begin + 4 * ARM_TT_L1_SIZE), FALSE,
++	    ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ #else
+ 	/*
+ 	 * TODO: do these pages really need to come from RO memory?
+-- 
+2.43.0
