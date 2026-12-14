@@ -1,0 +1,114 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -40,6 +40,31 @@
+ #include <arm/pmap.h>
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
++#if defined(SWEET)
++/*
++ * Physical-memory breadcrumb: no stack, no page tables, no framebuffer
++ * driver.  Draw a 64x32 block at xoff*4 for the two GOP addresses seen on
++ * cepheus/raphael.  If only the red blocks appear, start.s stopped before
++ * the bootstrap mappings; if red+green appear, it stopped after them.
++ */
++.macro SWEET_BREADCRUMB base, color, xoff
++	MOV64	x0, \base
++	MOV64	x1, \color
++	add		x0, x0, #(\xoff * 4)
++	mov		x2, #32
++1:
++	mov		x3, #64
++	mov		x4, x0
++2:
++	str		w1, [x4], #4
++	subs	x3, x3, #1
++	b.ne	2b
++	add		x0, x0, #4320
++	subs	x2, x2, #1
++	b.ne	1b
++.endm
++#endif
++
+ 
+ 
+ .macro MSR_VBAR_EL1_X0
+@@ -523,6 +548,9 @@
+ 	mov		x21, #0
+ 
+ #if defined(SWEET)
++	/* RED: start_first_cpu entry, before any mapping. */
++	SWEET_BREADCRUMB 0x90000000, 0xFFFF0000, 0
++	SWEET_BREADCRUMB 0x9c000000, 0xFFFF0000, 0
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed.
+ 	 * Use the real GOP framebuffer from boot_args->Video[0]; the cepheus
+ 	 * UEFI handoff reports 0x90000000, not the old 0x9c000000 literal. */
+@@ -715,6 +743,9 @@
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++	/* GREEN: both bootstrap mappings are installed. */
++	SWEET_BREADCRUMB 0x90000000, 0xFF00FF00, 64
++	SWEET_BREADCRUMB 0x9c000000, 0xFF00FF00, 64
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -199,6 +199,33 @@
+ 	kprintf("%s", early_ring);
+ }
+ 
++static void
++sweet_early_block(volatile uint32_t *fb, uint32_t color, unsigned int xoff)
++{
++	for (unsigned int y = 0; y < 32; y++) {
++		volatile uint32_t *line = fb + y * EARLY_STRIDE + xoff;
++		for (unsigned int x = 0; x < 64; x++) {
++			line[x] = color;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* BLUE: called before arm_vm_init, still on bootstrap V=P. */
++void
++sweet_early_breadcrumb(uint32_t color, unsigned int index)
++{
++	sweet_early_block((volatile uint32_t *)(uintptr_t)sweet_early_fb_pa,
++	    color, index * 64);
++}
++
++/* MAGENTA: called after arm_vm_init, early_fb is the final TTBR1 alias. */
++void
++sweet_early_breadcrumb_final(uint32_t color, unsigned int index)
++{
++	sweet_early_block(EARLY_FB, color, index * 64);
++}
++
+ void
+ sweet_early_set_video(uint64_t pa, uint64_t width, uint64_t height, uint64_t rowbytes)
+ {
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -9,6 +9,8 @@
+ #if defined(SWEET)
+ extern uint64_t sweet_early_fb_pa;
+ void sweet_early_mark(unsigned int stage, const char *label);
++void sweet_early_breadcrumb(uint32_t color, unsigned int index);
++void sweet_early_breadcrumb_final(uint32_t color, unsigned int index);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -574,8 +574,10 @@
+ 	gDramSize = *dram_size;
+ 
+ 
++	sweet_early_breadcrumb(0xFF0000FFu, 2);
+ 	sweet_early_mark(7, "entering arm_vm_init");
+ 	arm_vm_init(xmaxmem, args);
++	sweet_early_breadcrumb_final(0xFFFF00FFu, 3);
+ 	sweet_early_mark(15, "arm_vm_init returned");
+ 
+ 	if (debug_boot_arg) {
