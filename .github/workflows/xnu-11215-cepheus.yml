@@ -59,7 +59,7 @@ env:
 jobs:
   build:
     # 15.x sources (xnu-11215): macos-15 with Xcode 16.2 (the macOS 15.2/15.3 era toolchain).
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -97,7 +97,18 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja ccache
+          if [[ "$(uname -m)" == "x86_64" ]]; then
+            echo "Intel runner: skip Homebrew source builds; use preinstalled tools + pass-through stubs"
+            # build.sh only checks that gum/xcodes exist; noninteractive builds never call gum.
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+            # xnu honours CCACHE; this stub lets the shared cache steps run while
+            # compiling directly with the Xcode toolchain (no Homebrew ccache needed).
+            printf '%s\n' '#!/bin/sh' 'case "$1" in' '  --version) echo "ccache 0.0 (passthrough)"; exit 0 ;;' '  --print-stats) echo "cache_miss 0"; exit 0 ;;' '  -z|-C|-p|-s) exit 0 ;;' 'esac' 'exec "$@"' | sudo tee /usr/local/bin/ccache >/dev/null
+            sudo chmod +x /usr/local/bin/ccache
+          else
+            brew install jq gum bash cmake ninja ccache
+          fi
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
