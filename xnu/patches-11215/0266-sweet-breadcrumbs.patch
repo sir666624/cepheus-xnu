@@ -1,6 +1,6 @@
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -40,6 +40,32 @@
+@@ -40,6 +40,33 @@
  #include <arm/pmap.h>
  #endif /* __ARM_KERNEL_PROTECT__ */
  
@@ -16,6 +16,7 @@
 +	MOV64	x1, \color
 +	add		x0, x0, #(\xoff * 4)
 +	mov		x2, #32
++	mov		x5, #4320
 +1:
 +	mov		x3, #64
 +	mov		x4, x0
@@ -23,7 +24,7 @@
 +	str		w1, [x4], #4
 +	subs	x3, x3, #1
 +	b.ne	2b
-+	add		x0, x0, #4320
++	add		x0, x0, x5
 +	subs	x2, x2, #1
 +	b.ne	1b
 +	dsb		sy
@@ -33,7 +34,7 @@
  
  
  .macro MSR_VBAR_EL1_X0
-@@ -523,6 +549,9 @@
+@@ -523,6 +550,9 @@
  	mov		x21, #0
  
  #if defined(SWEET)
@@ -43,7 +44,7 @@
  	/* Stage 0: white 64x32 band, no stack or page tables needed.
  	 * Use the real GOP framebuffer from boot_args->Video[0]; the cepheus
  	 * UEFI handoff reports 0x90000000, not the old 0x9c000000 literal. */
-@@ -549,8 +578,13 @@
+@@ -549,8 +579,13 @@
  #endif
  
  	// Set low reset vector before attempting any loads
@@ -57,7 +58,7 @@
  	MSR_VBAR_EL1_X0
  
  
-@@ -709,12 +743,18 @@
+@@ -709,12 +744,18 @@
  	adrp	x14, EXT(sweet_early_fb_pa)@page
  	add		x14, x14, EXT(sweet_early_fb_pa)@pageoff
  	str		x10, [x14]
@@ -76,7 +77,7 @@
  #endif
  
  	/* Ensure TTEs are visible */
-@@ -837,8 +877,13 @@
+@@ -837,8 +878,13 @@
  
  	cbnz		x21, 1f
  #endif /* __ARM_KERNEL_PROTECT__ */
@@ -90,7 +91,7 @@
  	add		x0, x0, x22									// Convert exception vector address to KVA
  	sub		x0, x0, x23
  1:
-@@ -927,6 +972,311 @@
+@@ -927,6 +973,311 @@
  	// Branch to the trampoline
  	br		x0
  
