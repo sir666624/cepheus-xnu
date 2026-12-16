@@ -1,0 +1,219 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -346,8 +346,9 @@
+ }
+ 
+ /*
+- * Buttons. iOS takes the side/volume/home buttons as consumer-control
+- * keyboard events (AppleM68Buttons publishes the same usage pair).
++ * Buttons. AppleM68Buttons advertises Telephony/Phone (0x0B/0x01) as its
++ * device usage pair so backboardd opens it, while the key events themselves
++ * stay Consumer page usages (power 0x30, volume 0xE9/0xEA, menu 0x40).
+  */
+ class SweetHIDButtons : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+@@ -355,8 +356,8 @@
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void key(UInt32 usage, bool down);
+ protected:
+-	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
+-	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Telephony; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Tfon_Phone; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 1; }
+ private:
+ 	static void testFired(OSObject *owner, IOTimerEventSource *sender);
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -164,6 +164,7 @@
+ };
+ 
+ static bool cf_started;
++static bool cf_cepheus;
+ static int cf_mode = MODE_OFF;
+ static unsigned cf_ncpus;
+ static unsigned cf_log_secs = 10;
+@@ -507,7 +508,7 @@
+ 	const ml_topology_info_t *topo = ml_get_topology_info();
+ 	uint64_t big = 0, little = 0;
+ 
+-	for (unsigned i = 0; i < topo->num_cpus && i < 8; i++) {
++	for (unsigned i = 0; i < topo->num_cpus && i < cf_ncpus && i < 8; i++) {
+ 		if (topo->cpus[i].phys_id >= 0x400u) {  /* MPIDR Aff1 4-7: Cortex-A75 */
+ 			big |= 1ULL << topo->cpus[i].cpu_id;
+ 		} else {
+@@ -528,26 +529,44 @@
+ static void
+ cf_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	/* After the SMP bring-up: every selected CPU must be alive (their OSM domains powered). */
+-	cf_ncpus = ml_get_topology_info()->num_cpus;
+-	if (cf_ncpus > 8) {
+-		cf_ncpus = 8;
+-	}
+-	for (unsigned t = 0; t < CPUFREQ_UP_WAIT_S * 10; t++) {
+-		unsigned up = 0;
+-		for (unsigned c = 0; c < cf_ncpus; c++) {
+-			up += sweet_cpu_signal_is_enabled(c) ? 1 : 0;
+-		}
+-		if (up == cf_ncpus && cf_ncpus > 0) {
+-			break;
+-		}
+-		if (t == CPUFREQ_UP_WAIT_S * 10 - 1) {
+-			printf("SWEET CPUFREQ: only %u/%u CPUs up after %d s, leaving the frequencies alone\n",
+-			    up, cf_ncpus, CPUFREQ_UP_WAIT_S);
+-			cf_dom[0].state = cf_dom[1].state = CF_SKIPPED;
+-			goto out;
++	if (cf_cepheus) {
++		/* cepheus currently stays on CPU0 (secondary bring-up falls back to single core).
++		 * Apply the A55 OSM domain as soon as CPU0 is alive; domain 1 is skipped below. */
++		for (unsigned t = 0; t < 50 && !sweet_cpu_signal_is_enabled(0); t++) {
++			cf_sleep_ms(100);
++		}
++		cf_ncpus = 0;
++		for (unsigned c = 0; c < 8; c++) {
++			if (!sweet_cpu_signal_is_enabled(c)) {
++				break;
++			}
++			cf_ncpus++;
++		}
++		if (cf_ncpus == 0) {
++			cf_ncpus = 1;
++		}
++	} else {
++		/* After the SMP bring-up: every selected CPU must be alive (their OSM domains powered). */
++		cf_ncpus = ml_get_topology_info()->num_cpus;
++		if (cf_ncpus > 8) {
++			cf_ncpus = 8;
++		}
++		for (unsigned t = 0; t < CPUFREQ_UP_WAIT_S * 10; t++) {
++			unsigned up = 0;
++			for (unsigned c = 0; c < cf_ncpus; c++) {
++				up += sweet_cpu_signal_is_enabled(c) ? 1 : 0;
++			}
++			if (up == cf_ncpus && cf_ncpus > 0) {
++				break;
++			}
++			if (t == CPUFREQ_UP_WAIT_S * 10 - 1) {
++				printf("SWEET CPUFREQ: only %u/%u CPUs up after %d s, leaving the frequencies alone\n",
++				    up, cf_ncpus, CPUFREQ_UP_WAIT_S);
++				cf_dom[0].state = cf_dom[1].state = CF_SKIPPED;
++				goto out;
++			}
++			cf_sleep_ms(100);
+ 		}
+-		cf_sleep_ms(100);
+ 	}
+ 	if (cf_amp) {
+ 		cf_amp_setup();
+@@ -620,10 +639,17 @@
+ {
+ 	char arg[16] = "gov";
+ 	thread_t thread;
++	bool cepheus = sweet_board_is("xiaomi,cepheus");
+ 
+-	if (!sweet_board_beryllium() || cf_started) {
++	if (!(sweet_board_beryllium() || cepheus) || cf_started) {
+ 		return;
+ 	}
++	cf_cepheus = cepheus;
++	if (cepheus) {
++		/* SM8150 OSM: pwrcl (A55) 0x18323000, perfcl (A75/A76) 0x18325800 */
++		cf_dom[0].pa = 0x18323000u;
++		cf_dom[1].pa = 0x18325800u;
++	}
+ 	cf_started = true;
+ 	{
+ 		int on = 1, ms = 300, khz = 1766400;
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -164,6 +164,7 @@
+ 	uint32_t fua;                           /* ufsfua: 0 none, 1 B_FUA buffers, 2 every write */
+ 	uint32_t retries;                       /* ufsretries */
+ 	uint32_t syncsecs;                      /* ufssyncsecs */
++	uint32_t statssecs;                     /* ufsstatssecs: period of SWEET UFS STATS, 0 = only on errors */
+ 	bool dirty;                             /* writes completed since the last SYNCHRONIZE CACHE */
+ } su;
+ 
+@@ -189,6 +190,10 @@
+ 	uint64_t verify_ok, verify_bad, verify_io_errors;
+ 	uint64_t syncer_runs, syncer_errors, ioctl_syncs, user_flushes;
+ 	uint64_t final_flushes, final_flush_skipped;
++	uint64_t win_writes[SWEET_UFS_MAX_WINDOWS];        /* WRITE(10) cmds per published window */
++	uint64_t win_write_blocks[SWEET_UFS_MAX_WINDOWS];  /* 4 KiB blocks per published window */
++	uint64_t log_writes, log_write_blocks;             /* raw SWEETLOG area writes */
++	uint64_t other_writes, other_write_blocks;         /* outside windows/log (before manifest) */
+ 	uint32_t last_ocs, last_upiu, last_resp, last_status, last_sense;   /* last failed attempt */
+ 	uint32_t last_is, last_hcs;
+ 	uint32_t last_cdb;                      /* opcode of the last failed attempt */
+@@ -558,6 +563,28 @@
+ 	}
+ 	ss.writes++;
+ 	ss.write_blocks += count;
++	{
++		uint64_t rel = lba - su.first_block;
++		int wi = -1;
++		for (unsigned i = 0; i < su.nwin; i++) {
++			struct sweet_ufs_window *w = &su.win[i];
++			if (rel >= w->block_offset && rel - w->block_offset < w->nblocks) {
++				wi = (int)i;
++				break;
++			}
++		}
++		if (wi >= 0) {
++			ss.win_writes[wi]++;
++			ss.win_write_blocks[wi] += count;
++		} else if (su.nblocks > 1u + (4u << 20) / UFS_BLOCK &&
++		    rel >= su.nblocks - (1u + (4u << 20) / UFS_BLOCK)) {
++			ss.log_writes++;
++			ss.log_write_blocks += count;
++		} else {
++			ss.other_writes++;
++			ss.other_write_blocks += count;
++		}
++	}
+ 	if (fua) {
+ 		ss.strat_fua++;
+ 	} else {
+@@ -1302,6 +1329,8 @@
+ 	su.fua = 0;
+ 	su.retries = UFS_RETRIES;
+ 	su.syncsecs = UFS_SYNC_SECS;
++	su.statssecs = 600u;
++	PE_parse_boot_argn("ufsstatssecs", &su.statssecs, sizeof(su.statssecs));
+ 	PE_parse_boot_argn("ufsverify", &su.verify, sizeof(su.verify));
+ 	PE_parse_boot_argn("ufsfua", &su.fua, sizeof(su.fua));
+ 	PE_parse_boot_argn("ufsretries", &su.retries, sizeof(su.retries));
+@@ -1794,10 +1823,16 @@
+ 		if (error) {
+ 			ss.syncer_errors++;
+ 		}
+-		/* A stats line in the persistent log every minute, and at once when something went wrong. */
++		/* A stats line every ufsstatssecs (default 600 s; 0 = only when something goes wrong). */
+ 		uint64_t bad = ss.errors + ss.timeouts + ss.retries + ss.is_errors + ss.verify_bad +
+ 		    ss.verify_io_errors + ss.flush_errors + ss.strat_errors;
+-		if (bad != bad_mark || ++runs * su.syncsecs >= 60) {
++		bool due_bad = (bad != bad_mark);
++		bool due_time = false;
++		if (su.statssecs) {
++			runs++;
++			due_time = ((uint64_t)runs * su.syncsecs >= su.statssecs);
++		}
++		if (due_bad || due_time) {
+ 			printf("SWEET UFS STATS: rd %llu (%llu blk) wr %llu (%llu blk) flush %llu rmw %llu "
+ 			    "fua %llu | err %llu fail %llu timeout %llu retry %llu is_err %llu flush_err %llu "
+ 			    "strat_err %llu resid %llu verify ok %llu bad %llu io %llu | last cdb 0x%x ocs 0x%x "
+@@ -1807,6 +1842,13 @@
+ 			    ss.flush_errors, ss.strat_errors, ss.resid_nonzero, ss.verify_ok, ss.verify_bad,
+ 			    ss.verify_io_errors, ss.last_cdb, ss.last_ocs, ss.last_status, ss.last_sense,
+ 			    ss.last_is);
++			printf("SWEET UFS WRITES:");
++			for (unsigned i = 0; i < su.nwin; i++) {
++				printf(" win%u[%s]=%llu/%llublk", i, su.win[i].name,
++				    ss.win_writes[i], ss.win_write_blocks[i]);
++			}
++			printf(" log=%llu/%llublk other=%llu/%llublk\n",
++			    ss.log_writes, ss.log_write_blocks, ss.other_writes, ss.other_write_blocks);
+ 			bad_mark = bad;
+ 			runs = 0;
+ 		}
