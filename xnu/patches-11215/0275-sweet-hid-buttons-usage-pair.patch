@@ -1,0 +1,26 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -350,9 +350,9 @@
+ }
+ 
+ /*
+- * Buttons. AppleM68Buttons advertises Telephony/Phone (0x0B/0x01) as its
+- * device usage pair so backboardd opens it, while the key events themselves
+- * stay Consumer page usages (power 0x30, volume 0xE9/0xEA, menu 0x40).
++ * Buttons. 0275: primary usage pair is Generic Desktop / Keyboard (0x01/0x06)
++ * so backboardd's keyboard matcher accepts the sender; the key events
++ * themselves stay Consumer page usages (power 0x30, volume 0xE9/0xEA, menu 0x40).
+  */
+ class SweetHIDButtons : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+@@ -360,8 +360,8 @@
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void key(UInt32 usage, bool down);
+ protected:
+-	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Telephony; }
+-	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Tfon_Phone; }
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_GenericDesktop; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_GD_Keyboard; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 1; }
+ private:
+ 	static void testFired(OSObject *owner, IOTimerEventSource *sender);
