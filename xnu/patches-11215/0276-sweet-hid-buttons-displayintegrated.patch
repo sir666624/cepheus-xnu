@@ -1,0 +1,16 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -421,6 +421,13 @@
+ 	if (!IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
++	/*
++	 * 0276: tell backboardd this button source belongs to the built-in
++	 * display (as SweetHIDTouch does), so its sender descriptor matches
++	 * SpringBoard's default system dispatcher rule and button presses
++	 * are delivered to SpringBoard.
++	 */
++	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	if (PE_parse_boot_argn("sweethidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
+ 		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
+ 		if (fTest && _hidWorkLoop->addEventSource(fTest) == kIOReturnSuccess) {
