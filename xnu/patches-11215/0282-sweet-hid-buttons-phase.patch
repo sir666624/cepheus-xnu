@@ -1,0 +1,28 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1462,6 +1462,8 @@
+ 		IOLog("SWEET HID: IOHIDEventDriver key 0x%x event alloc failed\n", (unsigned)usage);
+ 		return;
+ 	}
++	/* 0282: down events are PhaseBegan (1), up events are PhaseEnded (4). */
++	event->setPhase(value ? kIOHIDEventPhaseBegan : kIOHIDEventPhaseEnded);
+ 	IOLog("SWEET HID: IOHIDEventDriver key page=0x%x usage=0x%x down=%u press=%u phase=%u (%u clients)\n",
+ 	    (unsigned)usagePage, (unsigned)usage, value ? 1 : 0, (unsigned)pressCount,
+ 	    (unsigned)event->getPhase(), _clients ? _clients->getCount() : 0);
+@@ -1723,9 +1725,15 @@
+ 	changed = (UInt8)(previous ^ desired);
+ 	for (int i = 0; i < 4 && changed; i++) {
+ 		UInt8 bit = (UInt8)(1u << i);
+-		if ((changed & bit) && (desired & bit)) {
++		if (!(changed & bit)) {
++			continue;
++		}
++		if (desired & bit) {
+ 			IOLog("SWEET HID: key 0x%x down bits=0x%x -> handleReport\n",
+ 			    (unsigned)usages[i], (unsigned)desired);
++		} else {
++			IOLog("SWEET HID: key 0x%x up bits=0x%x -> handleReport\n",
++			    (unsigned)usages[i], (unsigned)desired);
+ 		}
+ 	}
+ 	if (changed) {
