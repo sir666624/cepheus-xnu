@@ -1,0 +1,102 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -62,6 +62,7 @@
+ 
+ extern "C" uint64_t mach_absolute_time(void);
+ extern "C" void sweet_stage_mark(unsigned int bit);
++extern "C" void sweet_fb_power_key_toggle(void);
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -1960,6 +1961,9 @@
+ 		return;
+ 	}
+ 	gSweetButtons->key(usages[key], down != 0);
++	if (key == 0 && down) {
++		sweet_fb_power_key_toggle();
++	}
+ }
+ 
+ extern "C" void
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -498,6 +498,8 @@
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
++	void requestPowerChange(bool off);
++	void togglePowerChange(void);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
+ 	void presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+@@ -854,6 +856,50 @@
+ 	return true;
+ }
+ 
++void
++AppleCLCD::requestPowerChange(bool off)
++{
++	IOLockLock(fLock);
++	if (off != fPowerOff) {
++		fPowerOff = off;
++		fEmptyBlackArmed = !off;   /* 0233: the first swap after the display comes on may be layerless: black */
++		fFadeStep = 0;
++		fBlackDone = false;
++		fBlOffFailed = false;      /* 0242: every request tries the backlight again */
++		fDirty = true;     /* on: redraw the latest frame */
++	}
++	IOLockUnlock(fLock);
++	IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++}
++
++void
++AppleCLCD::togglePowerChange(void)
++{
++	bool off;
++
++	IOLockLock(fLock);
++	off = !fPowerOff;
++	fPowerOff = off;
++	fEmptyBlackArmed = !off;   /* 0233: the first swap after the display comes on may be layerless: black */
++	fFadeStep = 0;
++	fBlackDone = false;
++	fBlOffFailed = false;      /* 0242: every request tries the backlight again */
++	fDirty = true;     /* on: redraw the latest frame */
++	IOLockUnlock(fLock);
++	IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++}
++
++extern "C" void sweet_fb_power_key_toggle(void);
++
++void
++sweet_fb_power_key_toggle(void)
++{
++	AppleCLCD *fb = __atomic_load_n(&sweet_fb_shot_fb, __ATOMIC_ACQUIRE);
++	if (fb != NULL) {
++		fb->togglePowerChange();
++	}
++}
++
+ /*
+  * Screenshot of what the panel scans now (patch 0224): sysctl kern.sweet_fb_shot (bsd/dev/sweet_fb.c) asks for a
+  * copy, every scale-th pixel in both directions, BGRA, rows of *ow * 4 bytes. The source is the pooled surface of
+@@ -3583,18 +3629,7 @@
+ 		break;
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+-			bool off = args->scalarInput[0] == 0;
+-			IOLockLock(fFB->fLock);
+-			if (off != fFB->fPowerOff) {
+-				fFB->fPowerOff = off;
+-				fFB->fEmptyBlackArmed = !off;   /* 0233: the first swap after the display comes on may be layerless: black */
+-				fFB->fFadeStep = 0;
+-				fFB->fBlackDone = false;
+-				fFB->fBlOffFailed = false;      /* 0242: every request tries the backlight again */
+-				fFB->fDirty = true;     /* on: redraw the latest frame */
+-			}
+-			IOLockUnlock(fFB->fLock);
+-			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			fFB->requestPowerChange(args->scalarInput[0] == 0);
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
