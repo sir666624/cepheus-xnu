@@ -61,6 +61,7 @@
 #include "cepheus_i2c_bitbang.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern void machine_delay_until(uint64_t interval, uint64_t deadline);
 /* Mach MIG declaration is not included by BSD's exported thread.h. */
 extern kern_return_t thread_terminate(thread_t);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
