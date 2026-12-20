@@ -104,6 +104,9 @@ void sweet_touch_init(void);
 #define FTS_SYSTEM_RESET_VALUE  0x80u        /* software system reset */
 #define FTS_EVT_CONTROLLER_READY 0x03u       /* issued after system reset */
 #define FTS_DCHIP_ID_0          0x36u        /* LSB of an FTM5 ST-FTS part */
+#define FTS_SYSINFO_SIZE        208u         /* ftsCore.h SYS_INFO_SIZE */
+#define FTS_HEADER_SIGNATURE    0xA5u        /* sysinfo header byte */
+#define FTS_LOAD_SYS_INFO       0x01u        /* sysinfo data id */
 #define FTS_FIFO_EVENT_SIZE     8u
 #define FTS_FIFO_DEPTH          32u
 
@@ -564,6 +567,19 @@ fts_read_fb(uint16_t offset, uint8_t *buf, unsigned len)
 	return touch_msg(TOUCH_I2C_ADDR, NULL, 0, buf, len, false);
 }
 
+static unsigned
+fts_le16(const uint8_t *p)
+{
+	return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static uint32_t
+fts_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 static void
 touch_report(uint32_t mask, const int *x, const int *y)
 {
@@ -877,45 +893,25 @@ touch_thread(void *arg, wait_result_t result)
 		fts = !ce && id[0] == FTS_DCHIP_ID_0 && id[1] == 0x39;
 	}
 	if (!fts && !st.dead && st.gpio_i2c) {
-		/* ST-FTS answers 0x49 with 00:00 at DCHIP_ID. Probe alternate
-		 * hw registers, framebuffer sysinfo and a software system reset
-		 * (Linux fts_init: HW_REG_W ADDR_SYSTEM_RESET=0x80 then FIFO
-		 * EVT_ID_CONTROLLER_READY) to see whether the IC is running.
+		/* Follow Linux fts_init(): software system reset (HW_REG_W
+		 * ADDR_SYSTEM_RESET=0x80), wait for EVT_ID_CONTROLLER_READY,
+		 * then read the 208-byte system info from framebuffer 0xA6.
+		 * On this part DCHIP_ID hw-register reads return 00:00 even
+		 * though reset, FIFO events, CRC register and framebuffer work.
 		 */
 		touch_bb_tracing = false;
 		touch_bb_event_count = 0;
-		uint8_t d[8] = {0};
-		int e;
-		e = fts_read_hw(FTS_ADDR_DCHIP_FW_VER, d, 2);
-		printf("SWEET TOUCH (cepheus): diag fw-ver err=%d %02x:%02x\n", e, d[0], d[1]);
-		memset(d, 0, sizeof(d));
-		e = fts_read_hw(FTS_ADDR_DCHIP_ID, d, 4);
-		printf("SWEET TOUCH (cepheus): diag chip-id4 err=%d %02x:%02x:%02x:%02x\n",
-		    e, d[0], d[1], d[2], d[3]);
-		memset(d, 0, sizeof(d));
-		e = fts_read_hw(0x2000002du, d, 1);
-		printf("SWEET TOUCH (cepheus): diag icr err=%d %02x\n", e, d[0]);
-		memset(d, 0, sizeof(d));
-		e = fts_read_hw(0x20000078u, d, 1);
-		printf("SWEET TOUCH (cepheus): diag crc err=%d %02x\n", e, d[0]);
-		memset(d, 0, sizeof(d));
-		e = fts_read_hw(0x20000025u, d, 1);
-		printf("SWEET TOUCH (cepheus): diag bootopt err=%d %02x\n", e, d[0]);
-		memset(d, 0, sizeof(d));
-		e = fts_read_fb(0, d, 8);
-		printf("SWEET TOUCH (cepheus): diag fb err=%d %02x %02x %02x %02x %02x %02x %02x %02x\n",
-		    e, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
-		e = fts_write_hw(FTS_ADDR_SYSTEM_RESET, FTS_SYSTEM_RESET_VALUE);
-		printf("SWEET TOUCH (cepheus): diag swreset write err=%d\n", e);
+		int e = fts_write_hw(FTS_ADDR_SYSTEM_RESET, FTS_SYSTEM_RESET_VALUE);
+		printf("SWEET TOUCH (cepheus): reset write err=%d\n", e);
+		int ready = 0, fifo_errors = 0;
+		uint8_t ev[FTS_FIFO_EVENT_SIZE], first[FTS_FIFO_EVENT_SIZE] = {0};
+		unsigned polls = 0;
 		if (!e) {
-			int ready = 0, fifo_errors = 0;
-			uint8_t ev[FTS_FIFO_EVENT_SIZE], first[FTS_FIFO_EVENT_SIZE] = {0};
-			unsigned polls = 0;
 			for (; polls < 50; ++polls) {
 				memset(ev, 0, sizeof(ev));
 				int re = fts_read_cmd(FTS_CMD_READ_ALL_EVENTS, ev, sizeof(ev));
 				if (re) {
-					printf("SWEET TOUCH (cepheus): diag fifo err=%d poll=%u\n", re, polls);
+					printf("SWEET TOUCH (cepheus): fifo err=%d poll=%u\n", re, polls);
 					if (++fifo_errors >= 3) { break; }
 					touch_wait(10);
 					continue;
@@ -924,28 +920,50 @@ touch_thread(void *arg, wait_result_t result)
 				if (polls == 0) { memcpy(first, ev, sizeof(first)); }
 				if (ev[0] == FTS_EVT_CONTROLLER_READY) { ready = 1; break; }
 				if (ev[0] != 0 || polls == 0) {
-					printf("SWEET TOUCH (cepheus): diag fifo poll=%u evt=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+					printf("SWEET TOUCH (cepheus): fifo poll=%u evt=%02x %02x %02x %02x %02x %02x %02x %02x\n",
 					    polls, ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7]);
 				}
 				touch_wait(10);
 			}
-			printf("SWEET TOUCH (cepheus): diag swreset ready=%d polls=%u first=%02x %02x %02x %02x %02x %02x %02x %02x\n",
-			    ready, polls, first[0], first[1], first[2], first[3],
-			    first[4], first[5], first[6], first[7]);
 		}
-		touch_wait(50);
-		memset(d, 0, sizeof(d));
-		e = fts_read_hw(FTS_ADDR_DCHIP_ID, d, 2);
-		printf("SWEET TOUCH (cepheus): diag post-reset chip-id err=%d %02x:%02x\n",
-		    e, d[0], d[1]);
-		memset(d, 0, sizeof(d));
-		e = fts_read_hw(FTS_ADDR_DCHIP_FW_VER, d, 2);
-		printf("SWEET TOUCH (cepheus): diag post-reset fw-ver err=%d %02x:%02x\n",
-		    e, d[0], d[1]);
-		memset(d, 0, sizeof(d));
-		e = fts_read_fb(0, d, 8);
-		printf("SWEET TOUCH (cepheus): diag post-reset fb err=%d %02x %02x %02x %02x %02x %02x %02x %02x\n",
-		    e, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+		printf("SWEET TOUCH (cepheus): reset ready=%d polls=%u first=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    ready, polls, first[0], first[1], first[2], first[3],
+		    first[4], first[5], first[6], first[7]);
+		touch_wait(20);
+		uint8_t si[FTS_SYSINFO_SIZE];
+		memset(si, 0, sizeof(si));
+		e = fts_read_fb(0, si, sizeof(si));
+		unsigned api_rev = fts_le16(si + 4);
+		unsigned chip0_ver = fts_le16(si + 8);
+		unsigned chip0_id = fts_le16(si + 10);
+		unsigned chip1_ver = fts_le16(si + 12);
+		unsigned chip1_id = fts_le16(si + 14);
+		unsigned fw_ver = fts_le16(si + 16);
+		unsigned svn_rev = fts_le16(si + 18);
+		unsigned cfg_ver = fts_le16(si + 20);
+		unsigned cfg_proj = fts_le16(si + 22);
+		unsigned cx_ver = fts_le16(si + 24);
+		unsigned cx_proj = fts_le16(si + 26);
+		unsigned scr_x = fts_le16(si + 80);
+		unsigned scr_y = fts_le16(si + 82);
+		printf("SWEET TOUCH (cepheus): sysinfo err=%d hdr=%02x %02x %02x %02x len=%u\n",
+		    e, si[0], si[1], si[2], si[3], (unsigned)sizeof(si));
+		printf("SWEET TOUCH (cepheus): sysinfo api=%u.%u.%u chip0=%04x/%04x chip1=%04x/%04x fw=%04x svn=%04x cfg=%04x/%04x cx=%04x/%04x\n",
+		    si[7], si[6], api_rev, chip0_ver, chip0_id,
+		    chip1_ver, chip1_id, fw_ver, svn_rev,
+		    cfg_ver, cfg_proj, cx_ver, cx_proj);
+		printf("SWEET TOUCH (cepheus): sysinfo res=%ux%u tx=%u rx=%u key=%u force=%u afe=%02x/%02x/%02x proto=%02x\n",
+		    scr_x, scr_y, si[84], si[85], si[86], si[87],
+		    si[28], si[29], si[30], si[31]);
+		printf("SWEET TOUCH (cepheus): sysinfo crc fw=%08x cfg=%08x release=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+		    fts_le32(si + 64), fts_le32(si + 68),
+		    si[48], si[49], si[50], si[51], si[52], si[53], si[54], si[55]);
+		if (!e && si[0] == FTS_HEADER_SIGNATURE && si[1] == FTS_LOAD_SYS_INFO &&
+		    chip0_id != 0) {
+			fts = true;
+			printf("SWEET TOUCH (cepheus): sysinfo valid chip-id=%04x fw=%04x\n",
+			    chip0_id, fw_ver);
+		}
 	}
 	if (st.dead || !fts) {
 		printf("SWEET TOUCH (cepheus): no supported IC (fts=%d dead=%d); stopping\n",
