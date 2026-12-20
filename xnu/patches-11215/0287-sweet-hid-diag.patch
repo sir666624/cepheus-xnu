@@ -1,0 +1,444 @@
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventService.h b/iokit/Kernel/arm/hid/IOHIDEventService.h
+index 4e79ad5..94834ce 100755
+--- a/iokit/Kernel/arm/hid/IOHIDEventService.h
++++ b/iokit/Kernel/arm/hid/IOHIDEventService.h
+@@ -70,6 +70,7 @@ protected:
+ 	IOCommandGate *         _hidGate;
+ 	IOLock *                _clientLock;
+ 	OSArray *               _clients;	/* IOHIDEventServiceClient per open client */
++	UInt64                  _diagDispatchCount;
+ };
+ 
+ #endif /* _IOKIT_HID_IOHIDEVENTSERVICE_H */
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+index 391cca2..c5b7fb7 100755
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+@@ -52,6 +52,8 @@ IOHIDEventServiceQueue *IOHIDEventServiceQueue::withCapacity(UInt32 size, UInt32
+ 
+     dataQueue->_options = options;
+     dataQueue->_notificationCount = 0;
++    dataQueue->_diagEnqCount = 0;
++    dataQueue->_diagFailCount = 0;
+ 
+     PE_parse_boot_argn("hidq_no_full_msg", &noFullMsg, sizeof(noFullMsg));
+     dataQueue->_options |= (noFullMsg ? kIOHIDEventServiceQueueOptionNoFullNotification : 0);
+@@ -70,6 +72,16 @@ IOHIDEventServiceQueue *IOHIDEventServiceQueue::withCapacity(OSObject *owner, UI
+     return dataQueue;
+ }
+ 
++UInt32 IOHIDEventServiceQueue::diagHead()
++{
++    return dataQueue ? __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE) : 0xffffffffu;
++}
++
++UInt32 IOHIDEventServiceQueue::diagTail()
++{
++    return dataQueue ? __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED) : 0xffffffffu;
++}
++
+ void IOHIDEventServiceQueue::free()
+ {
+     if ( _descriptor )
+@@ -87,6 +99,7 @@ void IOHIDEventServiceQueue::free()
+ 
+ Boolean IOHIDEventServiceQueue::enqueueEvent( IOHIDEvent * event )
+ {
++    _diagEnqCount++;
+     IOByteCount         eventSize = event->getLength();
+     IOByteCount         dataSize  = ALIGNED_DATA_SIZE (eventSize, sizeof(uint32_t));
+     UInt32              head;
+@@ -182,6 +195,8 @@ Boolean IOHIDEventServiceQueue::enqueueEvent( IOHIDEvent * event )
+     if (result) {
+         // Publish the data we just enqueued
+         __c11_atomic_store((_Atomic UInt32 *)&dataQueue->tail, newTail, __ATOMIC_RELEASE);
++    } else {
++        _diagFailCount++;
+     }
+ 
+     if (tail != head) {
+@@ -199,6 +214,18 @@ Boolean IOHIDEventServiceQueue::enqueueEvent( IOHIDEvent * event )
+         head = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_RELAXED);
+     }
+ 
++    UInt64 n = _diagEnqCount;
++    if (n <= 12 || (n % 100) == 0 || !result || _diagFailCount <= 5) {
++        UInt32 h2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE);
++        UInt32 t2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED);
++        IOLog("SWEET HIDQ: enq n=%llu owner=%p type=%u evsz=%u datasz=%u head=%u tail=%u newTail=%u ok=%d full=%d opts=0x%x evopts=0x%x h2=%u t2=%u notify=%llu\n",
++            (unsigned long long)n, (void *)_owner, (unsigned)event->getType(),
++            (unsigned)eventSize, (unsigned)dataSize, head, tail, newTail,
++            result ? 1 : 0, queueFull ? 1 : 0, (unsigned)(_options | event->getOptions()),
++            (unsigned)event->getOptions(), h2, t2,
++            (unsigned long long)_notificationCount);
++    }
++
+     // Send notification (via mach message) that data is available if either the
+     // queue was empty prior to enqueue() or queue was emptied during enqueue()
+     if ( (event->getOptions() & kHIDDispatchOptionDeliveryNotificationSuppress) == 0) {
+@@ -229,6 +256,11 @@ Boolean IOHIDEventServiceQueue::enqueueEvent( IOHIDEvent * event )
+ void IOHIDEventServiceQueue::setNotificationPort(mach_port_t port) {
+     super::setNotificationPort(port);
+ 
++    UInt32 h = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE);
++    UInt32 t = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED);
++    IOLog("SWEET HIDQ: setNotificationPort owner=%p port=%p head=%u tail=%u pending=%d\n",
++        (void *)_owner, (void *)port, h, t, (h != t) ? 1 : 0);
++
+     if (dataQueue->head != dataQueue->tail)
+         sendDataAvailableNotification();
+ }
+@@ -238,6 +270,13 @@ void IOHIDEventServiceQueue::setNotificationPort(mach_port_t port) {
+ void IOHIDEventServiceQueue::sendDataAvailableNotification()
+ {
+     _notificationCount++;
++    UInt64 n = _notificationCount;
++    mach_msg_header_t * msgh = (mach_msg_header_t *)notifyMsg;
++    if (n <= 8 || (n % 100) == 0) {
++        IOLog("SWEET HIDQ: notify n=%llu owner=%p portSet=%d head=%u tail=%u\n",
++            (unsigned long long)n, (void *)_owner, (msgh && msgh->msgh_remote_port) ? 1 : 0,
++            diagHead(), diagTail());
++    }
+     super::sendDataAvailableNotification();
+ }
+ 
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
+index 9442710..33838a9 100755
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
+@@ -48,6 +48,8 @@ protected:
+     OSObject                *_owner;
+     UInt32                  _options;
+     UInt64                  _notificationCount;
++    UInt64                  _diagEnqCount;
++    UInt64                  _diagFailCount;
+ 
+     virtual void sendDataAvailableNotification() APPLE_KEXT_OVERRIDE;
+ 
+@@ -61,6 +63,11 @@ public:
+     inline void setState(Boolean state) { _state = state; }
+     
+     inline OSObject *getOwner() { return _owner; }
++    UInt32 diagHead();
++    UInt32 diagTail();
++    inline UInt64 diagNotifyCount() { return _notificationCount; }
++    inline UInt64 diagEnqCount() { return _diagEnqCount; }
++    inline UInt64 diagFailCount() { return _diagFailCount; }
+ 
+     virtual Boolean enqueueEvent(IOHIDEvent * event);
+ 
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+index 256a977..8b11b79 100755
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -21,6 +21,7 @@
+  * @APPLE_LICENSE_HEADER_END@
+  */
+ #include <AssertMacros.h>
++#include <IOKit/IOLib.h>
+ #include "IOHIDEventServiceUserClient.h"
+ #include "IOHIDEventServiceQueue.h"
+ #include "IOHIDEventData.h"
+@@ -129,6 +130,11 @@ exit:
+ 
+ IOReturn IOHIDEventServiceUserClient::registerNotificationPortGated(mach_port_t port, UInt32 type __unused, UInt32 refCon __unused)
+ {
++    _diagPortCount++;
++    IOLog("SWEET HIDUC: registerNotificationPort n=%llu owner=%s port=%p type=%u refCon=%u queue=%p head=%u tail=%u oldPort=%p\n",
++        (unsigned long long)_diagPortCount, _owner ? _owner->getName() : "?", (void *)port,
++        (unsigned)type, (unsigned)refCon, _queue,
++        _queue ? _queue->diagHead() : 0, _queue ? _queue->diagTail() : 0, (void *)_queuePort);
+     releaseNotificationPort(_queuePort);
+     _queuePort = port;
+     
+@@ -167,6 +173,9 @@ IOReturn IOHIDEventServiceUserClient::clientMemoryForTypeGated(
+                             IOMemoryDescriptor **       memory )
+ {
+     IOReturn ret = kIOReturnNoMemory;
++    _diagMemCount++;
++    IOLog("SWEET HIDUC: clientMemoryForType n=%llu owner=%s queue=%p\n",
++        (unsigned long long)_diagMemCount, _owner ? _owner->getName() : "?", _queue);
+             
+     if ( _queue ) {
+         IOMemoryDescriptor * memoryToShare = _queue->getMemoryDescriptor();
+@@ -185,6 +194,9 @@ IOReturn IOHIDEventServiceUserClient::clientMemoryForTypeGated(
+         // set the result
+         *options = 0;
+         *memory  = memoryToShare;
++        IOLog("SWEET HIDUC: clientMemoryForType owner=%s mem=%p ret=0x%x head=%u tail=%u\n",
++            _owner ? _owner->getName() : "?", memoryToShare, (unsigned)ret,
++            _queue->diagHead(), _queue->diagTail());
+     }
+         
+     return ret;
+@@ -199,9 +211,22 @@ IOReturn IOHIDEventServiceUserClient::externalMethod(uint32_t selector, IOExtern
+ {
+     ExternalMethodGatedArguments gatedArguments = {selector, args};
+     IOReturn result;
++    UInt64 n = 0;
+ 
++    _diagExternalCount++;
++    if (selector < 5) {
++        n = ++_diagExternalSel[selector];
++    } else {
++        n = _diagExternalCount;
++    }
+     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::externalMethodGated), &gatedArguments);
+ 
++    if (n <= 3 || (n % 50) == 0 || result != kIOReturnSuccess) {
++        IOLog("SWEET HIDUC: external owner=%s sel=%u n=%llu total=%llu args=%p -> 0x%x\n",
++            _owner ? _owner->getName() : "?", (unsigned)selector,
++            (unsigned long long)n, (unsigned long long)_diagExternalCount,
++            args, (unsigned)result);
++    }
+     return result;
+ }
+ 
+@@ -250,6 +275,21 @@ bool IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void * securit
+     _commandGate  = NULL;
+     _state        = 0;
+     _queue        = NULL;
++    _options      = 0;
++    _lastEventTime = 0;
++    _lastEventType = 0;
++    _droppedEventCount = 0;
++    _lastDroppedEventTime = 0;
++    _eventCount   = 0;
++    _queuePort    = MACH_PORT_NULL;
++    _diagCallbackCount = 0;
++    _diagCallbackDropCount = 0;
++    _diagCallbackFailCount = 0;
++    _diagExternalCount = 0;
++    for (int i = 0; i < 5; i++) _diagExternalSel[i] = 0;
++    _diagMemCount = 0;
++    _diagPortCount = 0;
++    IOLog("SWEET HIDUC: init ok\n");
+     
+ exit:
+     return result;
+@@ -326,9 +366,16 @@ bool IOHIDEventServiceUserClient::start( IOService * provider )
+     setProperty(kIOUserClientEntitlementsKey,                             kOSBooleanFalse);
+  
+     result = true;
++    IOLog("SWEET HIDUC: start ok owner=%s queue=%p qsize=%u head=%u tail=%u wl=%p gate=%p qopts=0x%x\n",
++        _owner ? _owner->getName() : "?", _queue, queueSize,
++        _queue ? _queue->diagHead() : 0, _queue ? _queue->diagTail() : 0,
++        workLoop, _commandGate, (unsigned)qOptions);
+ 
+ exit:
+-  
++    if (!result) {
++        IOLog("SWEET HIDUC: start FAILED owner=%s queue=%p wl=%p gate=%p\n",
++            _owner ? _owner->getName() : "?", _queue, workLoop, _commandGate);
++    }
+     return result;
+ }
+ 
+@@ -365,10 +412,12 @@ IOReturn IOHIDEventServiceUserClient::_open(
+ IOReturn IOHIDEventServiceUserClient::open(IOOptionBits options)
+ {
+     if (!_owner) {
++        IOLog("SWEET HIDUC: open failed: no owner\n");
+         return kIOReturnOffline;
+     }
+     
+     if (_state == kUserClientStateOpen) {
++        IOLog("SWEET HIDUC: open failed: still open owner=%s\n", _owner->getName());
+         return kIOReturnStillOpen;
+     }
+     
+@@ -379,10 +428,14 @@ IOReturn IOHIDEventServiceUserClient::open(IOOptionBits options)
+                         NULL, 
+                         OSMemberFunctionCast(IOHIDEventService::Action, 
+                         this, &IOHIDEventServiceUserClient::eventServiceCallback)) ) {
++       IOLog("SWEET HIDUC: open failed: exclusive owner=%s opts=0x%x\n", _owner->getName(), (unsigned)options);
+        return kIOReturnExclusiveAccess;
+     }
+     
+     _state = kUserClientStateOpen;
++    IOLog("SWEET HIDUC: open ok owner=%s opts=0x%x queue=%p head=%u tail=%u\n",
++        _owner->getName(), (unsigned)options, _queue,
++        _queue ? _queue->diagHead() : 0, _queue ? _queue->diagTail() : 0);
+     
+     return kIOReturnSuccess;
+ }
+@@ -403,9 +456,12 @@ IOReturn IOHIDEventServiceUserClient::_close(
+ //==============================================================================
+ IOReturn IOHIDEventServiceUserClient::close()
+ {
+-    
+-    
+     if (_owner && _state == kUserClientStateOpen) {
++        IOLog("SWEET HIDUC: close owner=%s events=%llu dropped=%u callbacks=%llu cbDrop=%llu cbFail=%llu notify=%llu\n",
++            _owner->getName(), (unsigned long long)_eventCount, (unsigned)_droppedEventCount,
++            (unsigned long long)_diagCallbackCount, (unsigned long long)_diagCallbackDropCount,
++            (unsigned long long)_diagCallbackFailCount,
++            (unsigned long long)(_queue ? _queue->diagNotifyCount() : 0));
+         _owner->close(this, _options | kIOHIDOpenedByEventSystem);
+         _state = kUserClientStateClose;
+     }
+@@ -607,7 +663,16 @@ void IOHIDEventServiceUserClient::eventServiceCallback(
+                                 IOHIDEvent *                    event, 
+                                 IOOptionBits                    options __unused)
+ {
++    _diagCallbackCount++;
++    UInt64 n = _diagCallbackCount;
+     if (!_queue || _state != kUserClientStateOpen) {
++        _diagCallbackDropCount++;
++        if (_diagCallbackDropCount <= 5 || (_diagCallbackDropCount % 100) == 0) {
++            IOLog("SWEET HIDUC: callback dropped n=%llu drop=%llu owner=%s queue=%p state=%u type=%u\n",
++                (unsigned long long)n, (unsigned long long)_diagCallbackDropCount,
++                _owner ? _owner->getName() : "?", _queue, (unsigned)_state,
++                event ? (unsigned)event->getType() : 0);
++        }
+         return;
+     }
+ 
+@@ -617,7 +682,18 @@ void IOHIDEventServiceUserClient::eventServiceCallback(
+     }
+ #endif
+     
+-    _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::enqueueEventGated), event);
++    IOReturn kr = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::enqueueEventGated), event);
++    if (kr != kIOReturnSuccess) {
++        _diagCallbackFailCount++;
++    }
++    if (n <= 8 || (n % 100) == 0 || kr != kIOReturnSuccess || _diagCallbackFailCount <= 5) {
++        IOLog("SWEET HIDUC: callback n=%llu owner=%s type=%u ev=%p gate=%p kr=0x%x events=%llu dropped=%u fail=%llu head=%u tail=%u\n",
++            (unsigned long long)n, _owner ? _owner->getName() : "?",
++            event ? (unsigned)event->getType() : 0, event, _commandGate, (unsigned)kr,
++            (unsigned long long)_eventCount, (unsigned)_droppedEventCount,
++            (unsigned long long)_diagCallbackFailCount,
++            _queue->diagHead(), _queue->diagTail());
++    }
+   
+ }
+ 
+@@ -637,6 +713,14 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
+             ++_droppedEventCount;
+             IOHID_DEBUG(kIOHIDDebugCode_HIDEventServiceEnqueueFail, event->getTimeStampOfType(kIOHIDEventTimestampTypeDefault), event->getOptions() & kIOHIDEventOptionContinuousTime, 0, 0);
+         }
++        UInt64 n = _eventCount;
++        if (n <= 8 || (n % 100) == 0 || !result || _droppedEventCount <= 5) {
++            IOLog("SWEET HIDUC: enqueueGated n=%llu owner=%s type=%u ok=%d dropped=%u qhead=%u qtail=%u notify=%llu\n",
++                (unsigned long long)n, _owner ? _owner->getName() : "?",
++                (unsigned)event->getType(), result ? 1 : 0, (unsigned)_droppedEventCount,
++                _queue->diagHead(), _queue->diagTail(),
++                (unsigned long long)_queue->diagNotifyCount());
++        }
+     }
+ }
+ 
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h
+index 06d1f06..f7ffdce 100755
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h
+@@ -66,6 +66,13 @@ private:
+     uint64_t                    _lastDroppedEventTime;
+     uint64_t                    _eventCount;
+     mach_port_t                 _queuePort;
++    uint64_t                    _diagCallbackCount;
++    uint64_t                    _diagCallbackDropCount;
++    uint64_t                    _diagCallbackFailCount;
++    uint64_t                    _diagExternalCount;
++    uint64_t                    _diagExternalSel[5];
++    uint64_t                    _diagMemCount;
++    uint64_t                    _diagPortCount;
+   
+     void eventServiceCallback(  IOHIDEventService *             sender,
+                                 void *                          context,
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 9ffcfcd..28c3aaa 100755
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -86,6 +86,7 @@ IOHIDEventService::start(IOService *provider)
+ 	}
+ 	_clientLock = IOLockAlloc();
+ 	_clients = OSArray::withCapacity(2);
++	_diagDispatchCount = 0;
+ 	_hidWorkLoop = getWorkLoop();
+ 	if (!_clientLock || !_clients || !_hidWorkLoop) {
+ 		return false;
+@@ -249,7 +250,17 @@ IOHIDEventService::dispatchEvent(IOHIDEvent *event, IOOptionBits options)
+ 	clients->retain();
+ 	IOLockUnlock(_clientLock);
+ 
+-	for (unsigned int i = 0; i < clients->getCount(); i++) {
++	_diagDispatchCount++;
++	UInt64 dn = _diagDispatchCount;
++	unsigned int clientCount = clients->getCount();
++	if (dn <= 8 || (dn % 64) == 0 || clientCount == 0) {
++		IOLog("SWEET HIDS: %s dispatch n=%llu type=%u len=%u clients=%u sender=0x%llx opts=0x%x\n",
++		    getName(), (unsigned long long)dn, event ? (unsigned)event->getType() : 0,
++		    event ? (unsigned)event->getLength() : 0, clientCount,
++		    (unsigned long long)getRegistryEntryID(), (unsigned)options);
++	}
++
++	for (unsigned int i = 0; i < clientCount; i++) {
+ 		IOHIDEventServiceClient *data = (IOHIDEventServiceClient *)clients->getObject(i);
+ 		if (data->action) {
+ 			(*data->action)(data->client, this, data->context, event, options);
+@@ -1832,7 +1843,8 @@ SweetHIDTouch::start(IOService *provider)
+ 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+ 	gSweetTouch = this;
+ 	registerService();
+-	IOLog("SWEET HID: touch registered\n");
++	IOLog("SWEET HID: touch registered panel=%dx%d logical=%dx%d off=%d,%d scale=%d pad=%d,%d\n",
++	    fPanelW, fPanelH, fLogicalW, fLogicalH, fOffX, fOffY, fScale, fPadX, fPadY);
+ 	return true;
+ }
+ 
+@@ -1867,6 +1879,12 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	}
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
++		static UInt64 rejectCount;
++		rejectCount++;
++		if (rejectCount <= 3 || (rejectCount % 500) == 0) {
++			IOLog("SWEET HID: touchdiag reject n=%llu f=%d d=%d raw=%d,%d\n",
++			    (unsigned long long)rejectCount, finger, down ? 1 : 0, x, y);
++		}
+ 		IOLockUnlock(fLock);
+ 		return;
+ 	}
+@@ -1874,6 +1892,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > fPanelW - 1 - SWEET_TOUCH_EDGE_PX ||
+ 		    y < SWEET_TOUCH_EDGE_PX || y > fPanelH - 1 - SWEET_TOUCH_EDGE_BOTTOM_PX;
+ 	}
++	bool edge = fEdge[finger];
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+ 	if (!collection) {
+@@ -1927,6 +1946,8 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerTouch, any);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, cmask);
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
++	UInt32 kids = collection->getChildren() ? collection->getChildren()->getCount() : 0;
++	IOByteCount evLen = collection->getLength();
+ 	IOLockUnlock(fLock);
+ 
+ 	/* Per-touch lines flood the screen console: boot-arg sweethidlog=1 */
+@@ -1936,9 +1957,22 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		PE_parse_boot_argn("sweethidlog", &on, sizeof(on));
+ 		touch_log = on ? 1 : 0;
+ 	}
++	static UInt64 seqCount, downCount, upCount, moveCount;
++	seqCount++;
++	if (down && !was) downCount++;
++	else if (!down && was) upCount++;
++	else moveCount++;
+ 	if (touch_log && was != down) {
+ 		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+-		    fEdge[finger] ? " edge" : "");
++		    edge ? " edge" : "");
++	}
++	if (touch_log && (was != down || seqCount <= 120 || (seqCount % 25) == 0)) {
++		IOLog("SWEET HID: touchdiag seq=%llu down=%llu up=%llu move=%llu f=%d d=%d was=%d moved=%d raw=%d,%d fixed=%d,%d edge=%d cmask=0x%x kids=%u any=%d len=%u\n",
++		    (unsigned long long)seqCount, (unsigned long long)downCount,
++		    (unsigned long long)upCount, (unsigned long long)moveCount,
++		    finger, down ? 1 : 0, was ? 1 : 0, moved ? 1 : 0, x, y,
++		    (int)nx, (int)ny, edge ? 1 : 0, (unsigned)cmask,
++		    (unsigned)kids, any ? 1 : 0, (unsigned)evLen);
+ 	}
+ 	dispatchEvent(collection);
+ 	collection->release();
