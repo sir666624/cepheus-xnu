@@ -161,6 +161,8 @@ struct touch_bb_event {
 static struct touch_bb_event touch_bb_events[1024];
 static unsigned touch_bb_event_count;
 static bool touch_bb_spin, touch_bb_tracing;
+/* Bounded raw FIFO event dump (boot-arg sweettouchraw=N lines). */
+static unsigned touch_raw_budget, touch_raw_logged;
 
 static uint32_t
 touch_rd(vm_offset_t base, uint32_t off)
@@ -624,8 +626,15 @@ touch_fts(void)
 	struct cepheus_fts_state frame = {.active = st.active};
 	memcpy(frame.x, st.x, sizeof(frame.x));
 	memcpy(frame.y, st.y, sizeof(frame.y));
+	memset(buf, 0, sizeof(buf)); /* Linux zero-initialises its FIFO buffer. */
 	int err = fts_read_cmd(FTS_CMD_READ_ALL_EVENTS, buf, FTS_FIFO_EVENT_SIZE);
-	if (err) { return err; }
+	if (err) {
+		if (touch_raw_logged < touch_raw_budget) {
+			touch_raw_logged++;
+			printf("SWEET TOUCH RAW: first-read err=%d\n", err);
+		}
+		return err;
+	}
 	unsigned remaining = buf[7] & 0x1fu;
 	/* Preserve the first popped event; read only the remaining events into
 	 * buf+8, matching Linux fts_event_handler. Do not overwrite the enter.
@@ -633,12 +642,39 @@ touch_fts(void)
 	if (remaining) {
 		err = fts_read_cmd(FTS_CMD_READ_ALL_EVENTS, buf + FTS_FIFO_EVENT_SIZE,
 		    remaining * FTS_FIFO_EVENT_SIZE);
-		if (err) { return err; }
+		if (err) {
+			if (touch_raw_logged < touch_raw_budget) {
+				touch_raw_logged++;
+				printf("SWEET TOUCH RAW: drain-read err=%d rem=%u first=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+				    err, remaining, buf[0], buf[1], buf[2], buf[3],
+				    buf[4], buf[5], buf[6], buf[7]);
+			}
+			return err;
+		}
 	}
+	bool raw_nonidle = remaining != 0 || buf[0] != 0;
 	for (unsigned i = 0; i <= remaining; ++i) {
 		const uint8_t *e = buf + i * FTS_FIFO_EVENT_SIZE;
-		if (e[0] == 0) { break; }
-		if (cepheus_fts_event(&frame, e)) { return EIO; }
+		if (e[0] == 0) {
+			if (raw_nonidle && touch_raw_logged < touch_raw_budget) {
+				touch_raw_logged++;
+				printf("SWEET TOUCH RAW: end i=%u rem=%u b=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+				    i, remaining, e[0], e[1], e[2], e[3],
+				    e[4], e[5], e[6], e[7]);
+			}
+			break;
+		}
+		int perr = cepheus_fts_event(&frame, e);
+		if (touch_raw_logged < touch_raw_budget) {
+			touch_raw_logged++;
+			unsigned rx = ((unsigned)(e[3] & 0x0fu) << 8) | e[2];
+			unsigned ry = ((unsigned)e[4] << 4) | (e[3] >> 4);
+			printf("SWEET TOUCH RAW: ev i=%u rem=%u b=%02x %02x %02x %02x %02x %02x %02x %02x f=%u tt=%u x=%u y=%u area=%u pe=%d act=%#x\n",
+			    i, remaining, e[0], e[1], e[2], e[3], e[4], e[5],
+			    e[6], e[7], e[1] >> 4, e[1] & 0x0fu, rx, ry,
+			    ((unsigned)e[5] << 8) | e[6], perr, frame.active);
+		}
+		if (perr) { return EIO; }
 	}
 	touch_report(frame.active, frame.x, frame.y);
 	return 0;
@@ -1027,6 +1063,7 @@ sweet_touch_init(void)
 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
 	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
 	(void)PE_parse_boot_argn("sweettouchgpio", &st.gpio_i2c, sizeof(st.gpio_i2c));
+	(void)PE_parse_boot_argn("sweettouchraw", &touch_raw_budget, sizeof(touch_raw_budget));
 	if (!enabled) {
 		printf("SWEET TOUCH (cepheus): disabled (sweettouch=0)\n");
 		return;
