@@ -10,10 +10,16 @@ struct cepheus_bb {
 	void (*drive)(void *, unsigned, int); /* low=1, released=0 */
 	int (*sample)(void *, unsigned);
 	void (*wait)(void *, unsigned);
+	/* Optional bus trace: 'S'tart, 'P'ut, 'R'ead bit, 'G'et, 'X'fer. */
+	void (*trace)(void *, char, unsigned, int);
 };
 
 static void bb_wait(struct cepheus_bb *b) { b->wait(b->ctx, 10); }
 static void bb_drive(struct cepheus_bb *b, unsigned line, int low) { b->drive(b->ctx, line, low); }
+static void bb_trace(struct cepheus_bb *b, char tag, unsigned a, int v)
+{
+	if (b->trace) { b->trace(b->ctx, tag, a, v); }
+}
 static void bb_release(struct cepheus_bb *b)
 {
 	bb_drive(b, BB_SDA, 0);
@@ -33,11 +39,12 @@ static int bb_start(struct cepheus_bb *b)
 	bb_drive(b, BB_SDA, 0);
 	bb_wait(b);
 	int error = bb_scl_high(b);
-	if (error) { return error; }
-	if (!b->sample(b->ctx, BB_SDA)) { return EBUSY; }
+	if (error) { bb_trace(b, 'S', 0, error); return error; }
+	if (!b->sample(b->ctx, BB_SDA)) { bb_trace(b, 'S', 0, EBUSY); return EBUSY; }
 	bb_drive(b, BB_SDA, 1);
 	bb_wait(b);
 	bb_drive(b, BB_SCL, 1);
+	bb_trace(b, 'S', 0, 0);
 	return 0;
 }
 static int bb_stop(struct cepheus_bb *b)
@@ -57,16 +64,22 @@ static int bb_put(struct cepheus_bb *b, uint8_t byte)
 		bb_drive(b, BB_SDA, !one);
 		bb_wait(b);
 		int error = bb_scl_high(b);
-		if (error) { return error; }
-		if (one && !b->sample(b->ctx, BB_SDA)) { return EAGAIN; }
+		if (error) { bb_trace(b, 'P', byte, -error); return error; }
+		if (one && !b->sample(b->ctx, BB_SDA)) {
+			bb_trace(b, 'P', byte, -EAGAIN);
+			return EAGAIN;
+		}
 		bb_drive(b, BB_SCL, 1);
 	}
 	bb_drive(b, BB_SDA, 0);
 	bb_wait(b);
+	if (b->trace) { bb_trace(b, 'a', byte, b->sample(b->ctx, BB_SDA)); }
 	int error = bb_scl_high(b);
-	if (error) { return error; }
+	if (error) { bb_trace(b, 'P', byte, -error); return error; }
 	int nack = b->sample(b->ctx, BB_SDA);
+	bb_trace(b, 'P', byte, nack);
 	bb_drive(b, BB_SCL, 1);
+	if (b->trace) { bb_trace(b, 'p', byte, b->sample(b->ctx, BB_SDA)); }
 	return nack ? ENXIO : 0;
 }
 static int bb_get(struct cepheus_bb *b, uint8_t *byte, int last)
@@ -75,9 +88,12 @@ static int bb_get(struct cepheus_bb *b, uint8_t *byte, int last)
 	bb_drive(b, BB_SDA, 0);
 	for (unsigned bit = 0; bit < 8; ++bit) {
 		bb_wait(b);
+		if (b->trace) { bb_trace(b, 'l', bit, b->sample(b->ctx, BB_SDA)); }
 		int error = bb_scl_high(b);
-		if (error) { return error; }
-		value = (uint8_t)((value << 1) | !!b->sample(b->ctx, BB_SDA));
+		if (error) { bb_trace(b, 'G', value, error); return error; }
+		int s = !!b->sample(b->ctx, BB_SDA);
+		value = (uint8_t)((value << 1) | s);
+		bb_trace(b, 'R', bit, s);
 		bb_drive(b, BB_SCL, 1);
 	}
 	bb_drive(b, BB_SDA, !last); /* ACK all but the final byte. */
@@ -86,6 +102,7 @@ static int bb_get(struct cepheus_bb *b, uint8_t *byte, int last)
 	bb_drive(b, BB_SCL, 1);
 	bb_drive(b, BB_SDA, 0);
 	if (!error) { *byte = value; }
+	bb_trace(b, 'G', value, error);
 	return error;
 }
 static int cepheus_bb_xfer(struct cepheus_bb *b, unsigned address,
@@ -113,6 +130,7 @@ static int cepheus_bb_xfer(struct cepheus_bb *b, unsigned address,
 	}
 	int stop_error = bb_stop(b);
 	bb_release(b);
+	bb_trace(b, 'X', nr, error ? error : stop_error);
 	return error ? error : stop_error;
 }
 #endif

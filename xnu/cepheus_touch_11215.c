@@ -141,6 +141,16 @@ static struct {
 } st;
 static int touch_sleep_chan;
 static struct cepheus_bb touch_bb;
+/* Diagnostic ring: drained with printf() only after a transfer finishes. */
+struct touch_bb_event {
+	char tag;
+	unsigned a;
+	int v;
+	uint32_t sda_io, scl_io;
+};
+static struct touch_bb_event touch_bb_events[1024];
+static unsigned touch_bb_event_count;
+static bool touch_bb_spin, touch_bb_tracing;
 
 static uint32_t
 touch_rd(vm_offset_t base, uint32_t off)
@@ -180,7 +190,41 @@ static int touch_bb_sample(void *ctx, unsigned line)
 	(void)ctx;
 	return (touch_rd(st.south, TOUCH_GPIO_IO(line == BB_SDA ? TOUCH_PIN_SDA : TOUCH_PIN_SCL)) & 1u) != 0;
 }
-static void touch_bb_wait(void *ctx, unsigned us) { (void)ctx; delay(us); }
+static void
+touch_bb_wait(void *ctx, unsigned us)
+{
+	(void)ctx;
+	if (!touch_bb_spin) { delay(us); return; }
+	uint64_t ticks = 0;
+	clock_interval_to_absolutetime_interval(us, NSEC_PER_USEC, &ticks);
+	machine_delay_until(ticks, mach_absolute_time() + ticks);
+}
+static void
+touch_bb_trace(void *ctx, char tag, unsigned a, int v)
+{
+	(void)ctx;
+	if (!touch_bb_tracing || touch_bb_event_count >=
+	    sizeof(touch_bb_events) / sizeof(touch_bb_events[0])) {
+		return;
+	}
+	struct touch_bb_event *e = &touch_bb_events[touch_bb_event_count++];
+	e->tag = tag;
+	e->a = a;
+	e->v = v;
+	e->sda_io = touch_rd(st.south, TOUCH_GPIO_IO(TOUCH_PIN_SDA));
+	e->scl_io = touch_rd(st.south, TOUCH_GPIO_IO(TOUCH_PIN_SCL));
+}
+static void
+touch_bb_dump(const char *when)
+{
+	printf("SWEET TOUCH (cepheus): bb trace %s n=%u\n", when, touch_bb_event_count);
+	for (unsigned i = 0; i < touch_bb_event_count; ++i) {
+		const struct touch_bb_event *e = &touch_bb_events[i];
+		printf("SWEET TOUCH BB[%u] %c a=%#x v=%d sda=%#x scl=%#x\n",
+		    i, e->tag, e->a, e->v, e->sda_io, e->scl_io);
+	}
+	touch_bb_event_count = 0;
+}
 
 static bool
 touch_bb_init(void)
@@ -195,7 +239,8 @@ touch_bb_init(void)
 		touch_wr(st.south, TOUCH_GPIO_IO(pin), st.saved_io[line] & ~2u);
 	}
 	st.pins_claimed = true;
-	touch_bb = (struct cepheus_bb){NULL, touch_bb_drive, touch_bb_sample, touch_bb_wait};
+	touch_bb = (struct cepheus_bb){NULL, touch_bb_drive, touch_bb_sample,
+	    touch_bb_wait, touch_bb_trace};
 	for (unsigned line = 0; line < 2; ++line) {
 		unsigned pin = line == BB_SDA ? TOUCH_PIN_SDA : TOUCH_PIN_SCL;
 		uint32_t cfg = touch_rd(st.south, TOUCH_GPIO_CFG(pin));
@@ -205,6 +250,26 @@ touch_bb_init(void)
 	}
 	printf("SWEET TOUCH (cepheus): GPIO open-drain I2C SDA=%d SCL=%d; no GPI/SMMU writes\n",
 	    touch_bb_sample(NULL, BB_SDA), touch_bb_sample(NULL, BB_SCL));
+	/* Raw drive/sample self-check: proves OE/latch/input paths on both pins. */
+	touch_bb_drive(NULL, BB_SDA, 1);
+	delay(10);
+	uint32_t sda_low_cfg = touch_rd(st.south, TOUCH_GPIO_CFG(TOUCH_PIN_SDA));
+	uint32_t sda_low_io = touch_rd(st.south, TOUCH_GPIO_IO(TOUCH_PIN_SDA));
+	int sda_low = touch_bb_sample(NULL, BB_SDA);
+	touch_bb_drive(NULL, BB_SDA, 0);
+	delay(10);
+	int sda_rel = touch_bb_sample(NULL, BB_SDA);
+	touch_bb_drive(NULL, BB_SCL, 1);
+	delay(10);
+	uint32_t scl_low_cfg = touch_rd(st.south, TOUCH_GPIO_CFG(TOUCH_PIN_SCL));
+	uint32_t scl_low_io = touch_rd(st.south, TOUCH_GPIO_IO(TOUCH_PIN_SCL));
+	int scl_low = touch_bb_sample(NULL, BB_SCL);
+	touch_bb_drive(NULL, BB_SCL, 0);
+	delay(10);
+	int scl_rel = touch_bb_sample(NULL, BB_SCL);
+	printf("SWEET TOUCH (cepheus): bb selftest sda_low=%d cfg=%#x io=%#x rel=%d scl_low=%d cfg=%#x io=%#x rel=%d\n",
+	    sda_low, sda_low_cfg, sda_low_io, sda_rel,
+	    scl_low, scl_low_cfg, scl_low_io, scl_rel);
 	return true;
 }
 
@@ -730,13 +795,48 @@ touch_thread(void *arg, wait_result_t result)
 	printf("SWEET TOUCH (cepheus): powered RESET cfg=%#x io=%#x VDDIO cfg=%#x io=%#x\n",
 	    touch_rd(st.gpio, TOUCH_GPIO_CFG(12)), touch_rd(st.gpio, TOUCH_GPIO_IO(12)),
 	    touch_rd(st.gpio, TOUCH_GPIO_CFG(84)), touch_rd(st.gpio, TOUCH_GPIO_IO(84)));
+	int spin = 0;
+	(void)PE_parse_boot_argn("sweetbbspin", &spin, sizeof(spin));
+	touch_bb_spin = spin != 0;
+	uint64_t wt0 = mach_absolute_time();
+	delay(10);
+	uint64_t wt1 = mach_absolute_time();
+	delay(1000);
+	uint64_t wt2 = mach_absolute_time();
+	printf("SWEET TOUCH (cepheus): delay(10)=%llu ticks delay(1000)=%llu ticks bb-spin=%d\n",
+	    (unsigned long long)(wt1 - wt0), (unsigned long long)(wt2 - wt1), touch_bb_spin);
 	if (st.gpio_i2c && !touch_bb_init()) { goto out; }
 
 	uint8_t id[2] = {0};
+	touch_bb_event_count = 0;
+	touch_bb_tracing = true;
+	uint64_t pt0 = mach_absolute_time();
 	int ce = fts_read_hw(FTS_ADDR_DCHIP_ID, id, sizeof(id));
-	printf("SWEET TOUCH (cepheus): probe 0x%02x err=%d chip-id=%02x:%02x irq=%#x\n",
-	    TOUCH_I2C_ADDR, ce, id[0], id[1], st.irq_status);
+	uint64_t pt1 = mach_absolute_time();
+	printf("SWEET TOUCH (cepheus): probe 0x%02x err=%d chip-id=%02x:%02x irq=%#x ticks=%llu\n",
+	    TOUCH_I2C_ADDR, ce, id[0], id[1], st.irq_status,
+	    (unsigned long long)(pt1 - pt0));
+	touch_bb_dump("probe1");
+	printf("SWEET TOUCH (cepheus): after probe1 SDA cfg=%#x io=%#x SCL cfg=%#x io=%#x\n",
+	    touch_rd(st.south, TOUCH_GPIO_CFG(TOUCH_PIN_SDA)),
+	    touch_rd(st.south, TOUCH_GPIO_IO(TOUCH_PIN_SDA)),
+	    touch_rd(st.south, TOUCH_GPIO_CFG(TOUCH_PIN_SCL)),
+	    touch_rd(st.south, TOUCH_GPIO_IO(TOUCH_PIN_SCL)));
 	bool fts = !ce && id[0] == FTS_DCHIP_ID_0 && id[1] == 0x39;
+	if (!fts && !st.dead) {
+		/* Second probe after an extra second separates boot timing from bus timing. */
+		touch_wait(1000);
+		id[0] = id[1] = 0;
+		touch_bb_event_count = 0;
+		pt0 = mach_absolute_time();
+		ce = fts_read_hw(FTS_ADDR_DCHIP_ID, id, sizeof(id));
+		pt1 = mach_absolute_time();
+		printf("SWEET TOUCH (cepheus): probe-retry 0x%02x err=%d chip-id=%02x:%02x irq=%#x ticks=%llu\n",
+		    TOUCH_I2C_ADDR, ce, id[0], id[1], st.irq_status,
+		    (unsigned long long)(pt1 - pt0));
+		touch_bb_dump("probe2");
+		fts = !ce && id[0] == FTS_DCHIP_ID_0 && id[1] == 0x39;
+	}
 	if (st.dead || !fts) {
 		printf("SWEET TOUCH (cepheus): no supported IC (fts=%d dead=%d); stopping\n",
 		    fts, st.dead);
@@ -746,8 +846,11 @@ touch_thread(void *arg, wait_result_t result)
 	 * upload or flash erase. After reset the controller does not scan by default.
 	 */
 	const uint8_t scan[] = {0xa0, 0x00, 0x01};
+	touch_bb_event_count = 0;
 	int scan_error = touch_msg(TOUCH_I2C_ADDR, scan, sizeof(scan), NULL, 0, false);
 	printf("SWEET TOUCH (cepheus): active scan err=%d\n", scan_error);
+	if (st.gpio_i2c) { touch_bb_dump("scan"); }
+	touch_bb_tracing = false;
 	if (scan_error) { goto out; }
 	printf("SWEET TOUCH (cepheus): selected ST-FTS, %dx%d, poll=10ms irq-hint=%d\n",
 	    TOUCH_X_MAX, TOUCH_Y_MAX, st.irq_hint);
