@@ -1,0 +1,325 @@
+name: build-userdata
+
+# Build the UniXNU userdata root image on macOS.
+#
+# Why macOS: unixnu/scripts/unixnu/userdata.py attaches the IPSW's OS and
+# Cryptex1,SystemOS disk images with `hdiutil` and reads the raw /dev/rdisk
+# devices. WSL2/Linux has no hdiutil, so the build cannot run there.
+#
+# Produces:
+#   out/cepheus/userdata/userdata-root.img
+#   out/cepheus/userdata/userdata-root.json
+#
+# Nothing is flashed. The JSON contains the `fastboot flash userdata ...`
+# command for the user to run after an explicit go/no-go.
+#
+# IPSW input (choose one):
+#   - ipsw_url: a direct https URL (Apple CDN, or a public release asset URL)
+#   - ipsw_release_tag + ipsw_release_asset: an asset in this repo's releases
+#     (works for private repos through GITHUB_TOKEN)
+#   - ipsw_base64: base64 text for a small test image only; workflow_dispatch
+#     inputs are nowhere near large enough for a full ~6 GB IPSW.
+#
+# The parent device repository does not track `unixnu/`; the second checkout
+# below fetches the pinned UniXNU driver, exactly like build-cepheus.yml does.
+#
+# Artifact limits: GitHub Actions artifacts have a per-artifact size cap. If
+# userdata-root.img is too large, set upload_release_tag to publish it as
+# <2 GiB release assets instead (or in addition).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: "Direct https URL of the IPSW (leave empty if using a release asset or base64)"
+        required: false
+        default: ""
+      ipsw_release_tag:
+        description: "Release tag in this repo that carries the IPSW asset"
+        required: false
+        default: ""
+      ipsw_release_asset:
+        description: "Release asset name for ipsw_release_tag"
+        required: false
+        default: ""
+      ipsw_base64:
+        description: "Base64-encoded IPSW (small test images only)"
+        required: false
+        default: ""
+      ipsw_filename:
+        description: "Filename to save the IPSW as"
+        required: false
+        default: "iPhone10,3_16.7.16_20H392_Restore.ipsw"
+      product:
+        description: "Product type selected from BuildManifest.plist"
+        required: false
+        default: "iPhone10,3"
+      board_id:
+        description: "ApBoardID override, hex (empty = derive for the product, e.g. 0x06)"
+        required: false
+        default: ""
+      upload_release_tag:
+        description: "Optional: also publish userdata-root.img as split release assets under this tag"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 360
+    env:
+      IPSW_URL: ${{ inputs.ipsw_url }}
+      IPSW_RELEASE_TAG: ${{ inputs.ipsw_release_tag }}
+      IPSW_RELEASE_ASSET: ${{ inputs.ipsw_release_asset }}
+      IPSW_BASE64: ${{ inputs.ipsw_base64 }}
+      IPSW_FILENAME: ${{ inputs.ipsw_filename }}
+      PRODUCT: ${{ inputs.product }}
+      BOARD_ID: ${{ inputs.board_id }}
+      UPLOAD_RELEASE_TAG: ${{ inputs.upload_release_tag }}
+
+    steps:
+      - name: Checkout device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Checkout UniXNU driver (pinned, not tracked by the device repo)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: b6ae99c17194e6a18fd819d3148e69fe405e91fc
+          path: device/unixnu
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lzfse
+        run: |
+          set -euo pipefail
+          # The userdata step itself uses hdiutil, not lzfse. Keep this
+          # non-fatal so a Homebrew formula problem cannot block the image.
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install lzfse \
+            || echo "::warning::brew install lzfse failed; userdata build does not require it"
+          command -v lzfse || true
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          df -h /
+          # The userdata build needs hdiutil (part of macOS), not Xcode.
+          # Hosted macOS images carry several Xcode versions; removing them
+          # leaves room for the IPSW plus the raw OS/SystemOS image.
+          sudo rm -rf /Applications/Xcode*.app
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator/Profiles/Runtimes"
+          df -h /
+
+      - name: Check macOS tools
+        run: |
+          set -euo pipefail
+          sw_vers
+          hdiutil info >/dev/null
+          echo "hdiutil: $(command -v hdiutil)"
+          python3 --version
+          unzip -v | head -2
+          gh --version | head -1 || echo "gh not found (only needed for release assets)"
+
+      - name: Resolve the IPSW
+        working-directory: device
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p ipsw
+          OUT="ipsw/$IPSW_FILENAME"
+          if [ -n "$IPSW_URL" ]; then
+            echo "downloading $IPSW_URL"
+            curl -fL --retry 4 --retry-delay 10 --retry-all-errors \
+              -o "$OUT" "$IPSW_URL"
+          elif [ -n "$IPSW_RELEASE_TAG" ] && [ -n "$IPSW_RELEASE_ASSET" ]; then
+            echo "downloading release asset $IPSW_RELEASE_ASSET from $IPSW_RELEASE_TAG"
+            gh release download "$IPSW_RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "$IPSW_RELEASE_ASSET" \
+              --dir ipsw --clobber
+            if [ "ipsw/$IPSW_RELEASE_ASSET" != "$OUT" ]; then
+              mv "ipsw/$IPSW_RELEASE_ASSET" "$OUT"
+            fi
+          elif [ -n "$IPSW_BASE64" ]; then
+            echo "decoding base64 IPSW (small test images only)"
+            python3 - "$OUT" <<'PY'
+          import base64
+          import os
+          import sys
+          data = os.environ.get("IPSW_BASE64", "")
+          if not data:
+              raise SystemExit("IPSW_BASE64 is empty")
+          with open(sys.argv[1], "wb") as handle:
+              handle.write(base64.b64decode(data, validate=True))
+          PY
+          else
+            echo "::error::no IPSW source: set ipsw_url, ipsw_release_tag+ipsw_release_asset, or ipsw_base64"
+            exit 1
+          fi
+          test -s "$OUT"
+          ls -lh "$OUT"
+          unzip -l "$OUT" BuildManifest.plist
+          shasum -a 256 "$OUT" | tee "$OUT.sha256"
+          echo "IPSW_PATH=$PWD/$OUT" >> "$GITHUB_ENV"
+
+      - name: Parse BuildManifest and fill board.toml
+        working-directory: device
+        run: |
+          set -euo pipefail
+          ARGS=(--ipsw "$IPSW_PATH" --board board.toml --product "$PRODUCT")
+          if [ -n "$BOARD_ID" ]; then
+            ARGS+=(--board-id "$BOARD_ID")
+          fi
+          python3 scripts/parse-ipsw.py "${ARGS[@]}"
+          echo '--- board.toml [ipsw] ---'
+          sed -n '/^\[ipsw\]/,/^\[/p' board.toml
+          git diff -- board.toml || true
+
+      - name: Dry run (checks IPSW members and partition size)
+        working-directory: device
+        run: |
+          set -euo pipefail
+          chmod +x unixnu/unixnu
+          ./unixnu/unixnu -D "$PWD" --out "$PWD/out" \
+            build userdata --ipsw "$IPSW_PATH" --dry-run
+
+      - name: Build userdata-root.img
+        working-directory: device
+        run: |
+          set -euo pipefail
+          df -h /
+          ./unixnu/unixnu -D "$PWD" --out "$PWD/out" \
+            build userdata --ipsw "$IPSW_PATH"
+          df -h /
+          ls -lh out/cepheus/userdata/
+          python3 -m json.tool out/cepheus/userdata/userdata-root.json
+          shasum -a 256 out/cepheus/userdata/userdata-root.img \
+            | tee out/cepheus/userdata/userdata-root.img.sha256
+          # The IPSW and the extracted OS/SystemOS DMGs are no longer needed;
+          # freeing them leaves room for the artifact upload / split fallback.
+          rm -f "$IPSW_PATH"
+          rm -rf out/ipsw
+          df -h /
+
+      - name: Verify the SHNGROOT manifest
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import struct
+          from pathlib import Path
+
+          root = Path("out/cepheus/userdata")
+          image = root / "userdata-root.img"
+          report = json.loads((root / "userdata-root.json").read_text())
+          with image.open("rb") as handle:
+              header = handle.read(4096)
+          assert header[:8] == b"SHNGROOT", "bad manifest magic"
+          version, count, image_bytes = struct.unpack_from("<IIQ", header, 8)
+          assert version == 1, f"bad manifest version {version}"
+          assert image_bytes == image.stat().st_size, "manifest size != file size"
+          assert hashlib.sha256(header[:4064]).digest() == header[4064:4096], "bad manifest checksum"
+          assert count == len(report["windows"]), "manifest window count mismatch"
+          for index in range(count):
+              name, offset, size, block, flags, digest = struct.unpack_from(
+                  "<32sQQII32s", header, 24 + 128 * index
+              )
+              entry = report["windows"][index]
+              assert name.rstrip(b"\0").decode() == entry["name"]
+              assert offset == entry["offset"] and size == entry["size"]
+              assert block == 512 and flags == 1
+              print(f"window {entry['name']}: offset={offset:#x} size={size} sha256={digest.hex()}")
+          print(f"image bytes: {image_bytes}")
+          print(f"partition bytes: {report['userdata_bytes']}")
+          print(f"flash command from report: {report['flash_command']}")
+          PY
+
+      - name: Upload userdata artifacts
+        id: upload_image
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cepheus-userdata-root
+          path: |
+            device/out/cepheus/userdata/userdata-root.img
+            device/out/cepheus/userdata/userdata-root.json
+            device/out/cepheus/userdata/userdata-root.img.sha256
+            device/board.toml
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload split userdata parts if the single artifact was too large
+        if: ${{ steps.upload_image.outcome == 'failure' }}
+        working-directory: device
+        run: |
+          set -euo pipefail
+          rm -rf artifact-parts
+          mkdir -p artifact-parts
+          # BSD split on macOS has no -d; two alphabetic suffixes are enough
+          # for ~10 GB at 1900 MiB per part.
+          split -b 1900m -a 2 out/cepheus/userdata/userdata-root.img \
+            artifact-parts/userdata-root.img.part.
+          cp out/cepheus/userdata/userdata-root.json artifact-parts/
+          cp out/cepheus/userdata/userdata-root.img.sha256 artifact-parts/
+          cp board.toml artifact-parts/
+          (cd artifact-parts && shasum -a 256 * > SHA256SUMS)
+          ls -lh artifact-parts
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.upload_image.outcome == 'failure' }}
+        with:
+          name: cepheus-userdata-root-parts
+          path: device/artifact-parts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Publish split release assets (optional)
+        if: ${{ inputs.upload_release_tag != '' }}
+        continue-on-error: true
+        working-directory: device
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$UPLOAD_RELEASE_TAG"
+          rm -rf release-parts
+          mkdir -p release-parts
+          if [ -d artifact-parts ]; then
+            cp artifact-parts/userdata-root.img.part.* release-parts/
+          else
+            # BSD split on macOS has no -d; two alphabetic suffixes are enough
+            # for ~10 GB at 1900 MiB per part.
+            split -b 1900m -a 2 out/cepheus/userdata/userdata-root.img \
+              release-parts/userdata-root.img.part.
+          fi
+          cp out/cepheus/userdata/userdata-root.json release-parts/
+          cp out/cepheus/userdata/userdata-root.img.sha256 release-parts/
+          (cd release-parts && shasum -a 256 * > SHA256SUMS)
+          ls -lh release-parts
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" \
+              --notes "UniXNU cepheus userdata-root.img, split into <2 GiB assets. Reassemble with: cat userdata-root.img.part.* > userdata-root.img"
+          fi
+          gh release upload "$tag" release-parts/* --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Diagnostics on failure
+        if: failure()
+        working-directory: device
+        run: |
+          df -h / || true
+          find out -maxdepth 3 -type f -ls 2>/dev/null | head -50 || true

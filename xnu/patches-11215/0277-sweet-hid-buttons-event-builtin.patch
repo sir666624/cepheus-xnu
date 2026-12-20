@@ -1,0 +1,11 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -446,6 +446,8 @@
+ 	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
+ 
+ 	if (event) {
++		/* 0277: mark the event itself built-in (as Apple's button drivers and virtual HID injections do). */
++		event->setIntegerValue(kIOHIDEventFieldIsBuiltIn, 1);
+ 		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
+ 		    _clients ? _clients->getCount() : 0);
+ 		dispatchEvent(event);

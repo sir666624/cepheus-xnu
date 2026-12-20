@@ -1,0 +1,80 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -23,6 +23,7 @@
+ #include <libkern/c++/OSData.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <kern/clock.h>
+ 
+ /*
+  * Presented (logical) display size: ADT /arm-io/disp0 canvas-width/height
+@@ -380,6 +381,7 @@
+ 	UInt32 fTestSecs;
+ 	UInt32 fTestCount;
+ 	UInt8 fButtons;
++	uint64_t fDownTime[4];
+ };
+ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+ 
+@@ -434,6 +436,9 @@
+ 		return false;
+ 	}
+ 	fButtons = 0;
++	for (int i = 0; i < 4; i++) {
++		fDownTime[i] = 0;
++	}
+ 	/*
+ 	 * 0276: tell backboardd this button source belongs to the built-in
+ 	 * display (as SweetHIDTouch does), so its sender descriptor matches
+@@ -525,18 +530,45 @@
+ void
+ SweetHIDButtons::key(UInt32 usage, bool down)
+ {
+-	UInt8 bit;
++	int idx;
+ 
+ 	switch (usage) {
+-	case kHIDUsage_Csmr_Menu:            bit = 1u << 0; break;
+-	case kHIDUsage_Csmr_Power:           bit = 1u << 1; break;
+-	case kHIDUsage_Csmr_VolumeIncrement: bit = 1u << 2; break;
+-	case kHIDUsage_Csmr_VolumeDecrement: bit = 1u << 3; break;
++	case kHIDUsage_Csmr_Menu:            idx = 0; break;
++	case kHIDUsage_Csmr_Power:           idx = 1; break;
++	case kHIDUsage_Csmr_VolumeIncrement: idx = 2; break;
++	case kHIDUsage_Csmr_VolumeDecrement: idx = 3; break;
+ 	default:
+ 		IOLog("SWEET HID: key 0x%x %s unsupported\n", (unsigned)usage, down ? "down" : "up");
+ 		return;
+ 	}
+-	UInt8 bits = down ? (UInt8)(fButtons | bit) : (UInt8)(fButtons & ~bit);
++	UInt8 bit = (UInt8)(1u << idx);
++	UInt8 bits;
++
++	if (down) {
++		if (!(fButtons & bit)) {
++			fDownTime[idx] = mach_absolute_time();
++		}
++		bits = (UInt8)(fButtons | bit);
++	} else {
++		/* 0279: quick taps are ignored by iOS; hold the down report >= 80 ms. */
++		uint64_t now = mach_absolute_time();
++		if (!fDownTime[idx]) {
++			fDownTime[idx] = now;
++		}
++		uint64_t held_ns = 0;
++		absolutetime_to_nanoseconds(now - fDownTime[idx], &held_ns);
++		uint64_t held_ms = held_ns / 1000000ULL;
++		if (held_ms < 80) {
++			IOSleep((unsigned)(80 - held_ms));
++			now = mach_absolute_time();
++			absolutetime_to_nanoseconds(now - fDownTime[idx], &held_ns);
++			held_ms = held_ns / 1000000ULL;
++		}
++		IOLog("SWEET HID: key 0x%x up after %llu ms (min 80)\n", (unsigned)usage,
++		    (unsigned long long)held_ms);
++		fDownTime[idx] = 0;
++		bits = (UInt8)(fButtons & ~bit);
++	}
+ 	if (!handleReport(2, bits)) {
+ 		IOLog("SWEET HID: handleReport id=2 failed (key 0x%x)\n", (unsigned)usage);
+ 	}

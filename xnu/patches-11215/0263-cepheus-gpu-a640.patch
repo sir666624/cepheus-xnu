@@ -1,0 +1,21 @@
+cepheus: select the A640 GPU board on xiaomi,cepheus
+
+0261 selects gpu_board_a640 only for "xiaomi,raphael". cepheus is the same
+SM8150 / Adreno 640 silicon (GPU 0x02c00000, GMU 0x02c6a000, GPUCC 0x02c90000,
+SMMU 0x02ca0000, chip id 0x06040001, SIDs 0x401/0x400, PDC 0x0b290000 /
+0x0b490000, cmd-db 0x85f20000, gcc_ddrss_gpu_axi 0x71154), and its ADT carries
+"xiaomi,cepheus". Select the same board for cepheus; the a640 board table needs
+no value changes.
+
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -4913,7 +4913,7 @@ sweet_a630_probe(void)
+ 	int mode = 0;
+ 	thread_t thread;
+ 
+-	if (sweet_board_raphael()) {
++	if (sweet_board_raphael() || sweet_board_is("xiaomi,cepheus")) {
+ 		gb = &gpu_board_a640;
+ 	} else if (!sweet_board_beryllium()) {
+ 		return;

@@ -1,0 +1,20 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -711,6 +711,17 @@
+ 	cpu_data_t      *cpu_data_ptr,
+ 	uint64_t __unused hib_header_phys)
+ {
++#if defined(SWEET)
++	/*
++	 * common_start installs SweetEarlyVectorBase on every CPU, and only the
++	 * boot CPU restores the real vectors after arm_vm_init.  Restore them on
++	 * secondaries before anything can unmask the pending self-IPI (IRQ);
++	 * otherwise the early diagnostic vector treats the IRQ as a fatal
++	 * exception and spins forever.
++	 */
++	sweet_early_restore_vectors();
++#endif
++
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif

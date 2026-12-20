@@ -1,0 +1,478 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -52,6 +52,7 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
++#include <libkern/crypto/sha2.h>
+ #include <machine/atomic.h>
+ 
+ #include "sweet_board.h"
+@@ -122,6 +123,22 @@
+ #define DMA_VERIFY      (DMA_BOUNCE + BOUNCE_SIZE)      /* second 1 MiB, only with ufsverify */
+ #define UFS_RETRIES     3u
+ #define UFS_SYNC_SECS   5u
++#define SWEET_UFS_MAX_WINDOWS 4u
++
++/*
++ * One published block device window.  SHNGROOT containers are published in the
++ * same order as NativeUfs RootPublication.h: SystemOS first, remaining windows,
++ * OS last.  A raw (non-SHNGROOT) partition is exposed as one "raw" window.
++ */
++struct sweet_ufs_window {
++	char name[32];
++	uint64_t offset;                        /* bytes from partition start */
++	uint64_t size;                          /* bytes */
++	uint64_t block_offset;                  /* 4 KiB blocks from partition start */
++	uint64_t nblocks;                       /* size rounded up to 4 KiB blocks */
++	dev_t bdev;
++	bool published;
++};
+ 
+ static struct {
+ 	vm_offset_t regs;
+@@ -132,6 +149,10 @@
+ 	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
+ 	uint32_t secsize;                       /* logical sector size for the BSD layer */
+ 	bool writable;                          /* boot-arg ufsrw=1 */
++	bool shngroot;                          /* parsed SHNGROOT manifest */
++	unsigned int nwin;                      /* published windows */
++	int root_minor;                         /* window published as OS/root */
++	struct sweet_ufs_window win[SWEET_UFS_MAX_WINDOWS];
+ 	bool cache;                             /* boot-arg ufscache=1 */
+ 	bool wait;                              /* boot-arg ufswait=1 */
+ 	bool dmasync;                           /* boot-arg ufsdmasync=1: real cache maintenance */
+@@ -623,6 +644,209 @@
+ 	return ENOENT;
+ }
+ 
++static uint32_t
++sweet_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint64_t
++sweet_le64(const uint8_t *p)
++{
++	return (uint64_t)sweet_le32(p) | ((uint64_t)sweet_le32(p + 4) << 32);
++}
++
++static struct sweet_ufs_window *
++sweet_ufs_window_for_dev(dev_t dev)
++{
++	unsigned int index = (unsigned int)minor(dev);
++	if (index >= su.nwin || index >= SWEET_UFS_MAX_WINDOWS) {
++		return NULL;
++	}
++	if (!su.win[index].size || !su.win[index].nblocks) {
++		return NULL;
++	}
++	return &su.win[index];
++}
++
++static void
++sweet_ufs_set_raw_window(void)
++{
++	memset(su.win, 0, sizeof(su.win));
++	strlcpy(su.win[0].name, "raw", sizeof(su.win[0].name));
++	su.win[0].offset = 0;
++	su.win[0].size = su.nblocks * UFS_BLOCK;
++	su.win[0].block_offset = 0;
++	su.win[0].nblocks = su.nblocks;
++	su.nwin = 1;
++	su.shngroot = false;
++	su.root_minor = 0;
++}
++
++/*
++ * Parse the SHNGROOT manifest at the first 4 KiB block of the userdata
++ * partition (caller holds sweet_ufs_lock after ufs_find_partition).
++ * Keeps su.first_block/su.nblocks as the full partition so the persistent log
++ * at the end of userdata never lands inside a published root window.
++ */
++static int
++sweet_ufs_parse_manifest(void)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int error = ufs_read_blocks(su.first_block, 1);
++	if (error) {
++		printf("SWEET UFS: userdata first block read failed: %d\n", error);
++		return error;
++	}
++	uint32_t magic0 = sweet_le32(b);
++	uint32_t magic1 = sweet_le32(b + 4);
++	printf("SWEET UFS: probe userdata LUN %u first block 0x%llx blocks %llu magic %08x %08x\n",
++	    su.lun, (unsigned long long)su.first_block, (unsigned long long)su.nblocks,
++	    magic0, magic1);
++	if (magic0 != 0x474e4853U || magic1 != 0x544f4f52U) {
++		printf("SWEET UFS: no SHNGROOT manifest; publishing raw partition as ufsroot0\n");
++		sweet_ufs_set_raw_window();
++		return 0;
++	}
++	uint32_t version = sweet_le32(b + 8);
++	uint32_t count = sweet_le32(b + 12);
++	uint64_t image_bytes = sweet_le64(b + 16);
++	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	printf("SWEET UFS: SHNGROOT manifest version=%u windows=%u image_bytes=0x%llx\n",
++	    version, count, (unsigned long long)image_bytes);
++	if (version != 1 || count == 0 || count > SWEET_UFS_MAX_WINDOWS) {
++		printf("SWEET UFS: SHNGROOT invalid header version=%u count=%u (status=2)\n",
++		    version, count);
++		return EINVAL;
++	}
++	if (image_bytes < UFS_BLOCK || (image_bytes & (UFS_BLOCK - 1)) ||
++	    image_bytes > part_bytes) {
++		printf("SWEET UFS: SHNGROOT image_bytes 0x%llx outside partition 0x%llx (status=4)\n",
++		    (unsigned long long)image_bytes, (unsigned long long)part_bytes);
++		return EINVAL;
++	}
++	SHA256_CTX ctx;
++	uint8_t digest[32];
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, b, 4064);
++	SHA256_Final(digest, &ctx);
++	if (memcmp(digest, b + 4064, 32) != 0) {
++		printf("SWEET UFS: SHNGROOT manifest SHA256 mismatch (status=3)\n");
++		return EINVAL;
++	}
++
++	struct {
++		char name[32];
++		uint64_t offset, size;
++		uint32_t bs, flags;
++		uint64_t rounded;
++	} parsed[SWEET_UFS_MAX_WINDOWS];
++	int os_index = -1, sys_index = -1;
++	memset(parsed, 0, sizeof(parsed));
++	for (uint32_t i = 0; i < count; i++) {
++		const uint8_t *e = b + 24 + 128 * i;
++		memcpy(parsed[i].name, e, 31);
++		parsed[i].name[31] = 0;
++		parsed[i].offset = sweet_le64(e + 32);
++		parsed[i].size = sweet_le64(e + 40);
++		parsed[i].bs = sweet_le32(e + 48);
++		parsed[i].flags = sweet_le32(e + 52);
++		parsed[i].rounded = (parsed[i].size + UFS_BLOCK - 1) &
++		    ~(uint64_t)(UFS_BLOCK - 1);
++		unsigned int len = 0;
++		while (len < 31 && parsed[i].name[len] >= 0x20 && parsed[i].name[len] <= 0x7e) {
++			len++;
++		}
++		bool name_ok = len > 0 && parsed[i].name[len] == 0;
++		if (!name_ok || parsed[i].bs != 512 || parsed[i].flags != 1) {
++			printf("SWEET UFS: SHNGROOT window[%u] invalid name/attrs name='%.31s' bs=%u flags=%u (status=%u)\n",
++			    i, parsed[i].name, parsed[i].bs, parsed[i].flags, !name_ok ? 5U : 7U);
++			return EINVAL;
++		}
++		if ((parsed[i].offset & (UFS_BLOCK - 1)) || parsed[i].offset < UFS_BLOCK ||
++		    (parsed[i].size & 511) || !parsed[i].size ||
++		    parsed[i].offset >= image_bytes ||
++		    parsed[i].size > image_bytes - parsed[i].offset ||
++		    parsed[i].rounded > image_bytes - parsed[i].offset) {
++			printf("SWEET UFS: SHNGROOT window[%u] %s out of bounds offset=0x%llx size=0x%llx (status=4)\n",
++			    i, parsed[i].name, (unsigned long long)parsed[i].offset,
++			    (unsigned long long)parsed[i].size);
++			return EINVAL;
++		}
++		for (uint32_t j = 0; j < i; j++) {
++			if (strcmp(parsed[i].name, parsed[j].name) == 0) {
++				printf("SWEET UFS: SHNGROOT duplicate window %s (status=5)\n",
++				    parsed[i].name);
++				return EINVAL;
++			}
++			if (parsed[i].offset < parsed[j].offset + parsed[j].rounded &&
++			    parsed[j].offset < parsed[i].offset + parsed[i].rounded) {
++				printf("SWEET UFS: SHNGROOT overlapping windows %s/%s (status=6)\n",
++				    parsed[i].name, parsed[j].name);
++				return EINVAL;
++			}
++		}
++		if (strcmp(parsed[i].name, "OS") == 0) {
++			os_index = (int)i;
++		} else if (strcmp(parsed[i].name, "SystemOS") == 0) {
++			sys_index = (int)i;
++		}
++		printf("SWEET UFS: SHNGROOT window[%u] %s offset=0x%llx size=0x%llx (%llu MiB) bs=%u flags=%u\n",
++		    i, parsed[i].name, (unsigned long long)parsed[i].offset,
++		    (unsigned long long)parsed[i].size,
++		    (unsigned long long)(parsed[i].size >> 20), parsed[i].bs, parsed[i].flags);
++	}
++	if (os_index < 0) {
++		printf("SWEET UFS: SHNGROOT has no OS window (status=5)\n");
++		return ENOENT;
++	}
++	if (count > 1 && sys_index < 0) {
++		printf("SWEET UFS: SHNGROOT note: no SystemOS window; publishing remaining windows\n");
++	}
++	/*
++	 * Publication order matches RootPublication.h: SystemOS first, other
++	 * windows, OS last.  ufsroot0=SystemOS, ufsroot1=OS for the 2-window image.
++	 */
++	unsigned int order[SWEET_UFS_MAX_WINDOWS];
++	unsigned int pos = 0;
++	if (sys_index >= 0) {
++		order[pos++] = (unsigned int)sys_index;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		if ((int)i != sys_index && (int)i != os_index) {
++			order[pos++] = i;
++		}
++	}
++	order[pos++] = (unsigned int)os_index;
++	memset(su.win, 0, sizeof(su.win));
++	for (unsigned int w_index = 0; w_index < count; w_index++) {
++		unsigned int src = order[w_index];
++		struct sweet_ufs_window *w = &su.win[w_index];
++		strlcpy(w->name, parsed[src].name, sizeof(w->name));
++		w->offset = parsed[src].offset;
++		w->size = parsed[src].size;
++		w->block_offset = parsed[src].offset / UFS_BLOCK;
++		w->nblocks = parsed[src].rounded / UFS_BLOCK;
++		if (w->block_offset + w->nblocks > su.nblocks) {
++			printf("SWEET UFS: SHNGROOT window %s exceeds partition (status=4)\n",
++			    w->name);
++			return EINVAL;
++		}
++		if (src == (unsigned int)os_index) {
++			su.root_minor = (int)w_index;
++		}
++		printf("SWEET UFS: publication plan ufsroot%u -> %s offset=0x%llx size=0x%llx blocks=0x%llx\n",
++		    w_index, w->name, (unsigned long long)w->offset,
++		    (unsigned long long)w->size, (unsigned long long)w->nblocks);
++	}
++	su.nwin = count;
++	su.shngroot = true;
++	printf("SWEET UFS: SHNGROOT parse OK; root window ufsroot%d (%s)\n",
++	    su.root_minor, su.win[su.root_minor].name);
++	return 0;
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -658,9 +882,9 @@
+ }
+ 
+ static int
+-sweet_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++sweet_ufs_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+-	if (!su.ready) {
++	if (!su.ready || !sweet_ufs_window_for_dev(dev)) {
+ 		return ENXIO;
+ 	}
+ 	return ((flags & FWRITE) && !su.writable) ? EROFS : 0;
+@@ -677,9 +901,16 @@
+ {
+ 	int error = 0;
+ 	caddr_t vaddr = NULL;
++	struct sweet_ufs_window *w = sweet_ufs_window_for_dev(buf_device(bp));
++	if (!w) {
++		buf_seterror(bp, ENXIO);
++		buf_biodone(bp);
++		return;
++	}
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+ 	uint32_t count = buf_count(bp);
+-	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	uint64_t win_bytes = w->size;
++	uint64_t win_first_block = su.first_block + w->block_offset;
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
+ 	bool fua = !rd && (su.fua >= 1) && (buf_flags(bp) & B_FUA);
+@@ -694,7 +925,7 @@
+ 		error = EROFS;
+ 		goto done;
+ 	}
+-	if (off > part_bytes || count > part_bytes - off) {
++	if (off > win_bytes || count > win_bytes - off) {
+ 		error = EINVAL;
+ 		goto done;
+ 	}
+@@ -715,7 +946,7 @@
+ 		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
+ 		void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 		if (rd) {
+-			error = ufs_read_blocks(su.first_block + lba, blocks);
++			error = ufs_read_blocks(win_first_block + lba, blocks);
+ 			if (!error) {
+ 				memcpy(vaddr + done, (const char *)bounce + skip, want);
+ 			}
+@@ -723,11 +954,11 @@
+ 			/* Partial device blocks at either end: read, merge, write back. */
+ 			if (skip || (want % UFS_BLOCK)) {
+ 				ss.strat_rmw++;
+-				error = ufs_read_blocks(su.first_block + lba, blocks);
++				error = ufs_read_blocks(win_first_block + lba, blocks);
+ 			}
+ 			if (!error) {
+ 				memcpy((char *)bounce + skip, vaddr + done, want);
+-				error = ufs_write_blocks_ex(su.first_block + lba, blocks, fua);
++				error = ufs_write_blocks_ex(win_first_block + lba, blocks, fua);
+ 			}
+ 		}
+ 		if (error) {
+@@ -752,11 +983,15 @@
+ }
+ 
+ static int
+-sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++sweet_ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+     __unused struct proc *p, int is_char)
+ {
+ 	uint32_t *f = (uint32_t *)data;
+ 	uint64_t *o = (uint64_t *)data;
++	struct sweet_ufs_window *w = sweet_ufs_window_for_dev(dev);
++	if (!w) {
++		return ENXIO;
++	}
+ 
+ 	switch (cmd) {
+ 	case DKIOCGETBLOCKSIZE:
+@@ -775,7 +1010,7 @@
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		*o = w->size / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = su.writable;
+@@ -819,9 +1054,16 @@
+ }
+ 
+ static int
+-sweet_ufs_psize(__unused dev_t dev)
++sweet_ufs_psize(dev_t dev)
+ {
+-	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++	if (!su.ready) {
++		return -1;
++	}
++	struct sweet_ufs_window *w = sweet_ufs_window_for_dev(dev);
++	if (!w) {
++		return -1;
++	}
++	return (int)MIN(w->size / su.secsize, INT_MAX);
+ }
+ 
+ static int
+@@ -1121,28 +1363,52 @@
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++	if (!error) {
++		error = sweet_ufs_parse_manifest();
++	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (error) {
++		printf("SWEET UFS: root probe failed: %d\n", error);
+ 		return error;
+ 	}
+ 
+ 	su.bmajor = bdevsw_add(-1, &sweet_ufs_bdevsw);
+ 	if (su.bmajor < 0) {
++		printf("SWEET UFS: bdevsw_add failed\n");
+ 		return ENXIO;
+ 	}
+ 	su.cmajor = cdevsw_add_with_bdev(-1, &sweet_ufs_cdevsw, su.bmajor);
+ 	if (su.cmajor < 0) {
++		printf("SWEET UFS: cdevsw_add failed\n");
+ 		return ENXIO;
+ 	}
+-	su.bdev = makedev(su.bmajor, 0);
+-	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+-	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+-	/* Only now, with the partition bounds known, can writes be allowed. */
++	static const char *const bdev_names[SWEET_UFS_MAX_WINDOWS] = {
++		"ufsroot0", "ufsroot1", "ufsroot2", "ufsroot3"
++	};
++	static const char *const cdev_names[SWEET_UFS_MAX_WINDOWS] = {
++		"rufsroot0", "rufsroot1", "rufsroot2", "rufsroot3"
++	};
++	/* Only now, with the partition/window bounds known, can writes be allowed. */
+ 	su.writable = (rw != 0);
++	for (unsigned int i = 0; i < su.nwin; i++) {
++		su.win[i].bdev = makedev(su.bmajor, i);
++		devfs_make_node(su.win[i].bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
++		    bdev_names[i]);
++		devfs_make_node(makedev(su.cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640,
++		    cdev_names[i]);
++		su.win[i].published = true;
++		printf("SWEET UFS: published BSD Name %s -> %s offset=0x%llx size=0x%llx minor=%u\n",
++		    bdev_names[i], su.win[i].name, (unsigned long long)su.win[i].offset,
++		    (unsigned long long)su.win[i].size, i);
++	}
++	su.bdev = su.win[su.root_minor].bdev;
+ 	su.ready = true;
+-	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+-	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+-	    su.writable ? "read-write" : "read-only", su.dma_pa);
++	printf("SWEET UFS: \"%s\" on LUN %u: partition first block 0x%llx, %llu MiB, %s; root=%s offset=0x%llx size=0x%llx, DMA at 0x%llx\n",
++	    want, su.lun, (unsigned long long)su.first_block, (unsigned long long)(su.nblocks * UFS_BLOCK >> 20),
++	    su.writable ? "read-write" : "read-only", su.win[su.root_minor].name,
++	    (unsigned long long)su.win[su.root_minor].offset,
++	    (unsigned long long)su.win[su.root_minor].size,
++	    (unsigned long long)su.dma_pa);
+ 	sweet_log_start();
+ 	sweet_ufs_syncer_start();
+ 	sweet_ufs_selftest_start();
+@@ -1641,11 +1907,11 @@
+ SYSCTL_UINT(_kern_sweet_ufs, OID_AUTO, cfg_retries, CTLFLAG_RD | CTLFLAG_LOCKED, &su.retries, 0, "boot-arg ufsretries");
+ SYSCTL_UINT(_kern_sweet_ufs, OID_AUTO, cfg_syncsecs, CTLFLAG_RD | CTLFLAG_LOCKED, &su.syncsecs, 0, "boot-arg ufssyncsecs");
+ 
+-/* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+-int sweet_ufs_rootdev(dev_t *dev);
++/* Root device for rd=ufsroot0/ufsroot1 (IOFindBSDRoot). */
++int sweet_ufs_rootdev(const char *name, dev_t *dev);
+ 
+ int
+-sweet_ufs_rootdev(dev_t *dev)
++sweet_ufs_rootdev(const char *name, dev_t *dev)
+ {
+ 	if (!su.ready) {
+ 		int error = sweet_ufs_init();
+@@ -1653,7 +1919,19 @@
+ 			return error;
+ 		}
+ 	}
+-	*dev = su.bdev;
++	if (!name || !dev) {
++		return EINVAL;
++	}
++	if (strncmp(name, "ufsroot", 7) != 0 || name[7] < '0' ||
++	    name[7] >= (char)('0' + su.nwin) || name[8] != 0) {
++		printf("SWEET UFS: root device %s not published (windows=%u)\n",
++		    name, su.nwin);
++		return ENOENT;
++	}
++	unsigned int index = (unsigned int)(name[7] - '0');
++	printf("SWEET UFS: root request %s -> window %s (minor %u, major %d)\n",
++	    name, su.win[index].name, index, su.bmajor);
++	*dev = su.win[index].bdev;
+ 	return 0;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -798,12 +798,14 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ //
+-//	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
++//	SWEET: root on an internal UFS partition/window (bsd/dev/sweet_ufs.c).
++//	ufsroot0 is the first published window (SystemOS for SHNGROOT) and
++//	ufsroot1 is the OS/root window published last, matching RootPublication.
+ //
+-	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+-		extern int sweet_ufs_rootdev(dev_t *dev);
++	if (strcmp(rdBootVar, "ufsroot0") == 0 || strcmp(rdBootVar, "ufsroot1") == 0) {
++		extern int sweet_ufs_rootdev(const char *name, dev_t *dev);
+ 		OSSafeReleaseNULL(matching);
+-		int ufs_error = sweet_ufs_rootdev(root);
++		int ufs_error = sweet_ufs_rootdev(rdBootVar, root);
+ 		if (ufs_error) {
+ 			panic("IOFindBSDRoot: SWEET UFS root %s unavailable: %d", rdBootVar, ufs_error);
+ 		}

@@ -1,0 +1,193 @@
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -92,81 +92,78 @@
+ void sweet_syserr_trace(struct proc *p, unsigned short code, int error, const uint64_t *arg);
+ 
+ /*
+- * launchd kevent / posix_spawn tracer (0152): how does launchd arm demand watches (EVFILT_MACHPORT = -8) on its
+- * service ports, and which posix_spawn fails? Prints, for pid 1 only, every kevent change item whose filter is
+- * EVFILT_MACHPORT (up to 400 lines) and every failing posix_spawn with path and psa_flags.
++ * launchd / xpcproxy posix_spawn tracer (0271):
++ *  - pid 1 (launchd) failing posix_spawn: path, errno, psa_flags (as 0152).
++ *  - xpcproxy (pid != 1): every posix_spawn target path before the call, and
++ *    path/errno/psa_flags when the call fails.
++ * The old EVFILT_MACHPORT kevent spam is intentionally gone: it drowned the
++ * framebuffer console while bringing up userland.
+  */
+-static int _Atomic sweet_lkq_count;
++static int _Atomic sweet_xsp_err_count;
++static int _Atomic sweet_xsp_enter_count;
++static int _Atomic sweet_xpx_exit_count;
+ 
++/* Before the syscall runs: log every target xpcproxy asks the kernel to spawn,
++ * and an xpcproxy exit() syscall (a crash is already logged by sweet_crash_log). */
+ static void
+-sweet_launchd_trace(struct proc *p, unsigned short code, int error, const uint64_t *arg)
++sweet_xpcproxy_trace_enter(struct proc *p, unsigned short code, const uint64_t *arg)
+ {
+-	if (proc_pid(p) != 1) {
++	if (proc_pid(p) == 1 || strncmp(p->p_comm, "xpcproxy", 8) != 0) {
+ 		return;
+ 	}
+-	if (code == 244 && error != 0) {
+-		char path[128];
+-		size_t done = 0;
+-		uint32_t sz[2] = { 0, 0 };
+-		uint64_t ap = 0;
+-		int16_t psa = -1;
+-		path[0] = '\0';
+-		if (arg[1] != 0) {
+-			(void)copyinstr((user_addr_t)arg[1], path, sizeof(path), &done);
+-			path[sizeof(path) - 1] = '\0';
+-		}
+-		if (arg[2] != 0 && copyin((user_addr_t)arg[2], sz, sizeof(sz)) == 0 &&
+-		    copyin((user_addr_t)arg[2] + 8, &ap, sizeof(ap)) == 0 && ap != 0) {
+-			(void)copyin((user_addr_t)ap, &psa, sizeof(psa));
++	if (code == 1) {                        /* exit(status) */
++		if (atomic_fetch_add(&sweet_xpx_exit_count, 1) < 80) {
++			printf("SWEET XPE: xpcproxy[%d] exit(%d)\n", proc_pid(p), (int)arg[0]);
+ 		}
+-		printf("SWEET SPAWN launchd posix_spawn e=%d \"%s\" attr_size=%u psa_flags=0x%x\n", error, path, sz[0],
+-		    (unsigned)(uint16_t)psa);
+ 		return;
+ 	}
+-	if (code != 363 && code != 369 && code != 374 && code != 375) {
++	if (code != 244) {
+ 		return;
+ 	}
+-	user_addr_t cl;
+-	int n;
+-	size_t isz;
+-	if (code == 363) {
+-		cl = (user_addr_t)arg[1]; n = (int)arg[2]; isz = 32;
+-	} else if (code == 369) {
+-		cl = (user_addr_t)arg[1]; n = (int)arg[2]; isz = 48;
+-	} else if (code == 374) {
+-		cl = (user_addr_t)arg[1]; n = (int)arg[2]; isz = sizeof(struct kevent_qos_s);
+-	} else {
+-		/* kevent_id(id, changelist, nchanges, ...) */
+-		cl = (user_addr_t)arg[1]; n = (int)arg[2]; isz = sizeof(struct kevent_qos_s);
+-	}
+-	if (cl == 0 || n <= 0) {
+-		return;
+-	}
+-	for (int i = 0; i < n && i < 16; i++) {
+-		struct kevent_qos_s kq;
+-		memset(&kq, 0, sizeof(kq));
+-		if (copyin(cl + i * isz, &kq, isz < sizeof(kq) ? isz : sizeof(kq)) != 0) {
+-			break;
+-		}
+-		int16_t filt;
+-		uint16_t fl;
+-		uint32_t ff;
+-		if (code == 363 || code == 369) {
+-			/* legacy layouts: struct kevent {ident u64? ...} only kevent64 matches the first fields */
+-			filt = kq.filter; fl = kq.flags; ff = (code == 369) ? kq.qos : 0;
+-		} else {
+-			filt = kq.filter; fl = kq.flags; ff = kq.fflags;
+-		}
+-		if (filt != -8 /* EVFILT_MACHPORT */) {
+-			continue;
+-		}
+-		if (atomic_fetch_add(&sweet_lkq_count, 1) < 400) {
+-			printf("SWEET KQ launchd code %u err %d id 0x%llx item %d/%d ident 0x%llx filt %d flags 0x%x fflags 0x%x "
+-			    "qos 0x%x data 0x%llx ext0 0x%llx ext1 0x%llx\n",
+-			    code, error, code == 375 ? arg[0] : 0ULL, i, n, kq.ident, filt, fl, ff, kq.qos,
+-			    (unsigned long long)kq.data, kq.ext[0], kq.ext[1]);
+-		}
++	if (atomic_fetch_add(&sweet_xsp_enter_count, 1) >= 300) {
++		return;
++	}
++	char path[128];
++	size_t done = 0;
++	path[0] = '\0';
++	if (arg[1] != 0) {
++		(void)copyinstr((user_addr_t)arg[1], path, sizeof(path), &done);
++		path[sizeof(path) - 1] = '\0';
+ 	}
++	printf("SWEET XS: xpcproxy[%d] -> \"%s\"\n", proc_pid(p), path);
++}
++
++static void
++sweet_launchd_trace(struct proc *p, unsigned short code, int error, const uint64_t *arg)
++{
++	if (code != 244) {
++		return;
++	}
++	if (proc_pid(p) != 1 && strncmp(p->p_comm, "xpcproxy", 8) != 0) {
++		return;
++	}
++	if (error == 0) {
++		return;
++	}
++	if (proc_pid(p) != 1 && atomic_fetch_add(&sweet_xsp_err_count, 1) >= 200) {
++		return;
++	}
++	char path[128];
++	size_t done = 0;
++	uint32_t sz[2] = { 0, 0 };
++	uint64_t ap = 0;
++	int16_t psa = -1;
++	path[0] = '\0';
++	if (arg[1] != 0) {
++		(void)copyinstr((user_addr_t)arg[1], path, sizeof(path), &done);
++		path[sizeof(path) - 1] = '\0';
++	}
++	if (arg[2] != 0 && copyin((user_addr_t)arg[2], sz, sizeof(sz)) == 0 &&
++	    copyin((user_addr_t)arg[2] + 8, &ap, sizeof(ap)) == 0 && ap != 0) {
++		(void)copyin((user_addr_t)ap, &psa, sizeof(psa));
++	}
++	printf("SWEET SPAWN %s[%d] posix_spawn e=%d \"%s\" attr_size=%u psa_flags=0x%x\n",
++	    p->p_comm, proc_pid(p), error, path, sz[0], (unsigned)(uint16_t)psa);
+ }
+ #endif
+ 
+@@ -262,6 +259,9 @@
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_xpcproxy_trace_enter(proc, code, &uthread->uu_arg[0]);
++#endif
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -613,7 +613,8 @@
+ #define SWEET_SYSERR_MAX        900
+ #define SWEET_SYSERR_DEFAULT    "containermanagerd,containermanagerd_system,usermanagerd,backboardd," \
+ 	"lsd,mobileactivationd,replicatord,passd,appprotectiond,findmydeviced,cryptexd,dropbear," \
+-	"financed,spaceattributiond,fairplayd.H2,PerfPowerServices,webinspectord,launchd,xpcproxy"
++	"financed,spaceattributiond,fairplayd.H2,PerfPowerServices,webinspectord,launchd,xpcproxy," \
++	"SpringBoard,lockdownd"
+ 
+ static char sweet_syserr_names[320];
+ static int sweet_syserr_state;                  /* 0 = not parsed, 1 = off, 2 = on */
+@@ -639,6 +640,7 @@
+ 	case 220: case 221: case 227: case 234: case 236: case 242: case 277: case 292:
+ 	case 338: case 340: case 345: case 398: case 266: case 268:
+ 		return 0;
++	case 244: /* posix_spawn(pid, path, adesc, argv, envp) */
+ 	case 463: case 464: case 466: case 467: case 468: case 469: case 470: case 472:
+ 	case 473: case 475:
+ 		return 1;
+@@ -678,6 +680,7 @@
+ 	case 234: return "getxattr";
+ 	case 236: return "setxattr";
+ 	case 242: return "fsctl";
++	case 244: return "posix_spawn";
+ 	case 266: return "shm_open";
+ 	case 268: return "sem_open";
+ 	case 277: return "open_extended";
+@@ -739,6 +742,10 @@
+ 	if (strings == NULL || end == NULL || end <= strings || (size_t)(end - strings) > (1U << 20)) {
+ 		return;
+ 	}
++	/* xpcproxy is spawned for every job; the target path is traced from posix_spawn instead. */
++	if (strcmp(name, "xpcproxy") == 0) {
++		return;
++	}
+ 	if (sweet_syserr_state == 0) {
+ 		if (!PE_parse_boot_argn("sweetsyserr", sweet_syserr_names, sizeof(sweet_syserr_names))) {
+ 			strlcpy(sweet_syserr_names, SWEET_SYSERR_DEFAULT, sizeof(sweet_syserr_names));

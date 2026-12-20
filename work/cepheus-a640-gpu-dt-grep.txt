@@ -1,0 +1,200 @@
+705:			regulator-name = "gpu_cx_gdsc";
+731:			regulator-name = "gpu_gx_gdsc";
+888:			iommus = <0x26 0x800 0x420>;
+1055:			qcom,smmu_sde_sec_cb {
+1056:				compatible = "qcom,smmu_sde_sec";
+1057:				iommus = <0x26 0x801 0x420>;
+2860:			power-domains = <0x28>;
+2882:			qcom,smmu_rot_unsec_cb {
+2883:				compatible = "qcom,smmu_sde_rot_unsec";
+2884:				iommus = <0x26 0x2040 0x00>;
+2889:			qcom,smmu_rot_sec_cb {
+2890:				compatible = "qcom,smmu_sde_rot_sec";
+2891:				iommus = <0x26 0x2041 0x00>;
+3779:		qcom,cam_smmu {
+3780:			compatible = "qcom,msm-cam-smmu";
+3783:			msm_cam_smmu_ife {
+3784:				compatible = "qcom,msm-cam-smmu-cb";
+3785:				iommus = <0x26 0x840 0x620 0x26 0x860 0x620 0x26 0xa40 0x620 0x26 0xa60 0x620 0x26 0xc40 0x620 0x26 0xc60 0x620 0x26 0xe40 0x620 0x26 0xe60 0x620>;
+3801:			msm_cam_smmu_jpeg {
+3802:				compatible = "qcom,msm-cam-smmu-cb";
+3803:				iommus = <0x26 0x2180 0x20 0x26 0x21a0 0x20>;
+3820:				compatible = "qcom,msm-cam-smmu-fw-dev";
+3825:			msm_cam_smmu_icp {
+3826:				compatible = "qcom,msm-cam-smmu-cb";
+3827:				iommus = <0x26 0x2222 0x00 0x26 0x2080 0x20 0x26 0x20a0 0x20 0x26 0x2100 0x20 0x26 0x2120 0x20 0x26 0x20c0 0x00 0x26 0x2140 0x00>;
+3876:			msm_cam_smmu_cpas_cdm {
+3877:				compatible = "qcom,msm-cam-smmu-cb";
+3878:				iommus = <0x26 0x2000 0x00>;
+3894:			msm_cam_smmu_secure {
+3895:				compatible = "qcom,msm-cam-smmu-cb";
+3900:			msm_cam_smmu_fd {
+3901:				compatible = "qcom,msm-cam-smmu-cb";
+3902:				iommus = <0x26 0x21c0 0x20 0x26 0x21e0 0x20>;
+3918:			msm_cam_smmu_lrme {
+3919:				compatible = "qcom,msm-cam-smmu-cb";
+3920:				iommus = <0x26 0x20e0 0x00 0x26 0x2160 0x00>;
+4642:				opp-hz = <0x00 0x8f0>;
+4646:				opp-hz = <0x00 0x11e1>;
+4650:				opp-hz = <0x00 0x1bc6>;
+4654:				opp-hz = <0x00 0x23c3>;
+4658:				opp-hz = <0x00 0x300a>;
+4662:				opp-hz = <0x00 0x379c>;
+4666:				opp-hz = <0x00 0x3b9a>;
+4696:				opp-hz = <0x00 0x2fa>;
+4700:				opp-hz = <0x00 0x478>;
+4704:				opp-hz = <0x00 0x6b8>;
+4708:				opp-hz = <0x00 0x826>;
+4712:				opp-hz = <0x00 0xa25>;
+4716:				opp-hz = <0x00 0xb71>;
+4720:				opp-hz = <0x00 0xf27>;
+4724:				opp-hz = <0x00 0x172b>;
+4728:				opp-hz = <0x00 0x1ae1>;
+4732:				opp-hz = <0x00 0x1f2c>;
+4736:				opp-hz = <0x00 0x1429>;
+4765:				opp-hz = <0x00 0x00>;
+4769:				opp-hz = <0x00 0x2fa>;
+4773:				opp-hz = <0x00 0x478>;
+4777:				opp-hz = <0x00 0x6b8>;
+4781:				opp-hz = <0x00 0x826>;
+4785:				opp-hz = <0x00 0xa25>;
+4789:				opp-hz = <0x00 0xb71>;
+4793:				opp-hz = <0x00 0xf27>;
+4797:				opp-hz = <0x00 0x172b>;
+4801:				opp-hz = <0x00 0x1ae1>;
+4805:				opp-hz = <0x00 0x1f2c>;
+4809:				opp-hz = <0x00 0x1429>;
+5069:				opp-hz = <0x00 0x01>;
+5185:		qcom,gpucc {
+5186:			compatible = "qcom,gpucc-sm8150\0syscon";
+5191:			qcom,gpu_cc_gmu_clk_src-opp-handle = <0x6a>;
+5258:			qcom,gpucc = <0x71>;
+7160:				iommus = <0x26 0x1001 0x460>;
+7167:				iommus = <0x26 0x1004 0x460>;
+7174:				iommus = <0x26 0x1005 0x460>;
+7181:				iommus = <0x26 0x1006 0x460>;
+7188:				iommus = <0x26 0x1007 0x460>;
+7195:				iommus = <0x26 0x1008 0x460>;
+7202:				iommus = <0x26 0x1002 0x460>;
+7209:				iommus = <0x26 0x1003 0x460>;
+7217:				iommus = <0x26 0x1009 0x460>;
+7224:				iommus = <0x26 0x1b23 0x00>;
+7231:				iommus = <0x26 0x1b24 0x00>;
+7238:				iommus = <0x26 0x1b25 0x00>;
+7245:				iommus = <0x26 0x5a1 0x00>;
+7252:				iommus = <0x26 0x5a2 0x00>;
+7259:				iommus = <0x26 0x5a3 0x00>;
+7731:			qcom,smmu-s1-enable;
+7733:			iommus = <0x26 0x506 0x11 0x26 0x516 0x11>;
+7739:				iommus = <0x26 0x512 0x00 0x26 0x518 0x00 0x26 0x519 0x00 0x26 0x51f 0x00>;
+7747:				iommus = <0x26 0x513 0x00 0x26 0x51c 0x00 0x26 0x51d 0x00 0x26 0x51e 0x00>;
+7780:			qcom,smmu-s1-enable;
+7782:			iommus = <0x26 0x504 0x11 0x26 0x514 0x11>;
+8123:			gpuss-0-usr {
+8315:			gpuss-1-usr {
+8400:					gpu_vdd_cdev {
+8407:			gpuss-0-lowf {
+8416:					gpuss0-trip {
+8476:					gpu_vdd_cdev {
+8552:					gpu_vdd_cdev {
+8628:					gpu_vdd_cdev {
+8635:			gpuss-max-step {
+8642:					gpu-trip0 {
+8652:					gpu_cdev {
+9365:					ibat_gpu0 {
+9400:					ibat_gpu1 {
+9436:					vbat_gpu0 {
+9472:					vbat_gpu1 {
+9498:					vbat_gpu2 {
+9606:					vph_gpu0 {
+9643:					vph_gpu1 {
+9670:					vph_gpu2 {
+9804:				iommus = <0x26 0x1b46 0x08 0x26 0x1b4d 0x02 0x26 0x1b50 0x01>;
+10245:				iommus = <0x26 0x1b53 0x00>;
+10267:			iommus = <0x26 0xd6 0x00>;
+10268:			qcom,smmu-cfg = <0x01>;
+10283:			iommus = <0x26 0x616 0x00>;
+10284:			qcom,smmu-cfg = <0x01>;
+10299:			iommus = <0x26 0x7b6 0x00>;
+10300:			qcom,smmu-cfg = <0x01>;
+10340:			qcom,arm-smmu;
+10341:			qcom,smmu-fast-map;
+10366:		ipa_smmu_ap {
+10367:			compatible = "qcom,ipa-smmu-ap-cb";
+10368:			iommus = <0x26 0x520 0x00>;
+10375:		ipa_smmu_wlan {
+10376:			compatible = "qcom,ipa-smmu-wlan-cb";
+10377:			iommus = <0x26 0x521 0x00>;
+10382:		ipa_smmu_uc {
+10383:			compatible = "qcom,ipa-smmu-uc-cb";
+10384:			iommus = <0x26 0x522 0x00>;
+10406:			reg-names = "smmu_iova_base\0smmu_iova_ipa";
+10506:			reg-names = "membase\0smmu_iova_base\0smmu_iova_ipa";
+10507:			iommus = <0x26 0x640 0x01>;
+10540:			qcom,smmu-support;
+10541:			qcom,smmu-mapping = <0x20000000 0xe0000000>;
+10542:			qcom,smmu-s1-en;
+10543:			qcom,smmu-fast-map;
+10544:			qcom,smmu-coherent;
+10571:			qcom,smmu-s1-bypass;
+10572:			iommus = <0x26 0x620 0x00>;
+17915:			mas-acm-gpu-tcu {
+17917:				label = "mas-acm-gpu-tcu";
+17968:			mas-qnm-gpu {
+17970:				label = "mas-qnm-gpu";
+18630:			slv-qhs-gpuss-cfg {
+18632:				label = "slv-qhs-gpuss-cfg";
+19294:			qcom,smmu-sid-base = <0x1d80>;
+19314:					qcom,smmu-cfg = <0x03>;
+19778:			qcom,smmu-sid-base = <0x1e00>;
+19797:					qcom,smmu-cfg = <0x03>;
+20685:			iommus = <0x26 0x5e0 0x00 0x26 0x4a0 0x00>;
+20824:			reg-names = "ddr-ch0-cfg\0ddr-ch23-cfg\0ddr-ch0-ctrl\0ddr-ch23-ctrl\0apss-testbus-mux-cfg\0apss-rsc-hwevent-mux0-select\0gpu-rsc-hwevent-mux0-select\0sde-rsc-hwevent-mux0-select";
+23022:		apps-smmu@0x15000000 {
+23023:			compatible = "qcom,qsmmu-v500";
+23035:			qcom,msm-bus,name = "apps_smmu";
+23044:				compatible = "qcom,qsmmuv500-tbu";
+23050:				qcom,msm-bus,name = "apps_smmu";
+23059:				compatible = "qcom,qsmmuv500-tbu";
+23065:				qcom,msm-bus,name = "apps_smmu";
+23074:				compatible = "qcom,qsmmuv500-tbu";
+23089:				compatible = "qcom,qsmmuv500-tbu";
+23093:				qcom,msm-bus,name = "apps_smmu";
+23102:				compatible = "qcom,qsmmuv500-tbu";
+23117:				compatible = "qcom,qsmmuv500-tbu";
+23121:				qcom,msm-bus,name = "apps_smmu";
+23130:				compatible = "qcom,qsmmuv500-tbu";
+23136:				qcom,msm-bus,name = "apps_smmu";
+23145:				compatible = "qcom,qsmmuv500-tbu";
+23154:				qcom,msm-bus,name = "apps_smmu";
+23163:				compatible = "qcom,qsmmuv500-tbu";
+23178:		kgsl_iommu_test_device {
+23180:			iommus = <0x237 0x07 0x00>;
+23183:		kgsl_iommu_coherent_test_device {
+23185:			iommus = <0x237 0x09 0x00>;
+23191:			iommus = <0x26 0x21 0x00>;
+23196:			iommus = <0x26 0x23 0x00>;
+23210:				iommus = <0x26 0xc3 0x00>;
+23652:				iommus = <0x26 0x603 0x00>;
+23941:				iommus = <0x26 0x7a3 0x00>;
+24196:				iommus = <0x26 0x4e3 0x00>;
+24308:			iommus = <0x26 0x1081 0x400>;
+24982:				qcom,smmu-version = <0x02>;
+24983:				qcom,smmu-enabled;
+24984:				iommus = <0x26 0x1b21 0x00>;
+24985:				qcom,smmu-sid-mask = <0x00 0x0f>;
+25455:				iommus = <0x26 0x2300 0x60>;
+25463:				iommus = <0x26 0x2304 0x60>;
+25472:				iommus = <0x26 0x2301 0x04>;
+25481:				iommus = <0x26 0x2303 0x20>;
+25565:			iommus = <0x26 0x140 0x00>;
+25676:			iommus = <0x26 0x1b2f 0x00>;
+25690:			iommus = <0x26 0x160 0x00>;
+25691:			qcom,smmu-s1-bypass;
+25770:		qcom,kgsl-hyp {
+25773:			qcom,firmware-name = "a640_zap";
+25777:		qcom,kgsl-busmon {
+25778:			label = "kgsl-busmon";
+25779:			compatible = "qcom,kgsl-busmon";
+25783:		qcom,gpubw {
+25791:		gpu-opp-table {

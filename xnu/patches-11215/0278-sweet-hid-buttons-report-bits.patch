@@ -1,0 +1,155 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -20,6 +20,7 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSData.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ 
+@@ -354,20 +355,31 @@
+  * so backboardd's keyboard matcher accepts the sender; the key events
+  * themselves stay Consumer page usages (power 0x30, volume 0xE9/0xEA, menu 0x40).
+  */
++/*
++ * 0278: report-bit buttons (UniXNU-sheng ButtonProbe/NativeHidInput layout):
++ * report 2 bit0 Menu 0x40, bit1 Power 0x30, bit2 Volume+ 0xE9,
++ * bit3 Volume- 0xEA. Key changes update the held-bit mask and
++ * handleReport() parses the difference into standard Consumer Page
++ * keyboard events with explicit HID phases (the kernel tree has no
++ * IOHIDDevice/IOHIDEventDriver base, so the report parser lives here).
++ */
+ class SweetHIDButtons : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void key(UInt32 usage, bool down);
++	bool handleReport(UInt8 reportID, UInt8 bits);
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_GenericDesktop; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_GD_Keyboard; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 1; }
+ private:
++	void dispatchKey(UInt32 usage, bool down);
+ 	static void testFired(OSObject *owner, IOTimerEventSource *sender);
+ 	IOTimerEventSource *fTest;
+ 	UInt32 fTestSecs;
+ 	UInt32 fTestCount;
++	UInt8 fButtons;
+ };
+ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+ 
+@@ -421,6 +433,7 @@
+ 	if (!IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
++	fButtons = 0;
+ 	/*
+ 	 * 0276: tell backboardd this button source belongs to the built-in
+ 	 * display (as SweetHIDTouch does), so its sender descriptor matches
+@@ -428,6 +441,26 @@
+ 	 * are delivered to SpringBoard.
+ 	 */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
++	/* 0278: standard Keyboard collection + Consumer report 2 descriptor. */
++	static const unsigned char reportDescriptor[] = {
++	    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,
++	    0x85, 0x01,
++	    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
++	    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
++	    0x75, 0x08, 0x95, 0x01, 0x81, 0x03,
++	    0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65,
++	    0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
++	    0x85, 0x02, 0x05, 0x0c, 0x09, 0x40, 0x09, 0x30, 0x09, 0xe9, 0x09, 0xea,
++	    0x15, 0x00, 0x25, 0x01,
++	    0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
++	    0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
++	    0xc0,
++	};
++	OSData *desc = OSData::withBytes(reportDescriptor, sizeof(reportDescriptor));
++	if (desc) {
++		setProperty(kIOHIDReportDescriptorKey, desc);
++		desc->release();
++	}
+ 	if (PE_parse_boot_argn("sweethidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
+ 		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
+ 		if (fTest && _hidWorkLoop->addEventSource(fTest) == kIOReturnSuccess) {
+@@ -441,15 +474,18 @@
+ }
+ 
+ void
+-SweetHIDButtons::key(UInt32 usage, bool down)
++SweetHIDButtons::dispatchKey(UInt32 usage, bool down)
+ {
+ 	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
+ 
+ 	if (event) {
++		IOHIDEventPhaseBits phase = down ? kIOHIDEventPhaseBegan : kIOHIDEventPhaseEnded;
+ 		/* 0277: mark the event itself built-in (as Apple's button drivers and virtual HID injections do). */
+ 		event->setIntegerValue(kIOHIDEventFieldIsBuiltIn, 1);
+-		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
+-		    _clients ? _clients->getCount() : 0);
++		/* 0278: explicit phase, as IOHIDEventDriver sets in dispatchEvent(). */
++		event->setPhase(phase);
++		IOLog("SWEET HID: key 0x%x %s phase=%u (%u clients)\n", (unsigned)usage,
++		    down ? "down" : "up", (unsigned)phase, _clients ? _clients->getCount() : 0);
+ 		dispatchEvent(event);
+ 		event->release();
+ 	} else {
+@@ -457,6 +493,55 @@
+ 	}
+ }
+ 
++bool
++SweetHIDButtons::handleReport(UInt8 reportID, UInt8 bits)
++{
++	static const UInt32 usages[4] = {
++		kHIDUsage_Csmr_Menu, kHIDUsage_Csmr_Power,
++		kHIDUsage_Csmr_VolumeIncrement, kHIDUsage_Csmr_VolumeDecrement,
++	};
++
++	if (reportID != 2) {
++		IOLog("SWEET HID: handleReport id=%u unsupported\n", (unsigned)reportID);
++		return false;
++	}
++	UInt8 old = fButtons;
++	bits &= 0x0f;
++	if (old == bits) {
++		return true;
++	}
++	fButtons = bits;
++	IOLog("SWEET HID: handleReport id=2 bits=0x%x -> 0x%x ok\n", (unsigned)old, (unsigned)bits);
++	for (int i = 0; i < 4; i++) {
++		bool was = (old >> i) & 1;
++		bool now = (bits >> i) & 1;
++		if (was != now) {
++			dispatchKey(usages[i], now);
++		}
++	}
++	return true;
++}
++
++void
++SweetHIDButtons::key(UInt32 usage, bool down)
++{
++	UInt8 bit;
++
++	switch (usage) {
++	case kHIDUsage_Csmr_Menu:            bit = 1u << 0; break;
++	case kHIDUsage_Csmr_Power:           bit = 1u << 1; break;
++	case kHIDUsage_Csmr_VolumeIncrement: bit = 1u << 2; break;
++	case kHIDUsage_Csmr_VolumeDecrement: bit = 1u << 3; break;
++	default:
++		IOLog("SWEET HID: key 0x%x %s unsupported\n", (unsigned)usage, down ? "down" : "up");
++		return;
++	}
++	UInt8 bits = down ? (UInt8)(fButtons | bit) : (UInt8)(fButtons & ~bit);
++	if (!handleReport(2, bits)) {
++		IOLog("SWEET HID: handleReport id=2 failed (key 0x%x)\n", (unsigned)usage);
++	}
++}
++
+ void
+ SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
+ {

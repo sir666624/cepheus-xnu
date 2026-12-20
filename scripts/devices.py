@@ -116,6 +116,13 @@ DEVICES = {
         # the ADT fallback when UEFI hands over no Video.
         'fb': 0x9c000000,
         'fb_size': 0x2400000,
+        # xnu-11215 ARM_LARGE_MEMORY pre-maps only one 32 MiB L1 block at
+        # dynamic_memory_begin.  The early pe_serial fbcon runs before
+        # STARTUP_SUB_KMEM and maps through pmap_map_bd(); a 36 MiB mapping
+        # crosses that L1 boundary and panics.  Keep the early console in the
+        # top 2 MiB (15 text rows) and let the real sweetfb driver use
+        # boot_args Video for the full panel.
+        'fbcon_size': 0x200000,
         'fb_w': 1080,
         'fb_h': 2340,
         'fb_stride': 1080 * 4,

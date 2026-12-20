@@ -1,0 +1,501 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -40,6 +40,33 @@
+ #include <arm/pmap.h>
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
++#if defined(SWEET)
++/*
++ * Physical-memory breadcrumbs.  No stack, no page tables, no framebuffer
++ * driver: draw a 64x32 block at xoff*4 pixels for both GOP addresses seen on
++ * cepheus/raphael.  Red = entry, green = after bootstrap mappings, blue/magenta
++ * come from C before/after arm_vm_init.
++ */
++.macro SWEET_BREADCRUMB base, color, xoff
++	MOV64	x0, \base
++	MOV64	x1, \color
++	add		x0, x0, #(\xoff * 4)
++	mov		x2, #32
++	mov		x5, #4320
++1:
++	mov		x3, #64
++	mov		x4, x0
++2:
++	str		w1, [x4], #4
++	subs	x3, x3, #1
++	b.ne	2b
++	add		x0, x0, x5
++	subs	x2, x2, #1
++	b.ne	1b
++	dsb		sy
++.endm
++#endif
++
+ 
+ 
+ .macro MSR_VBAR_EL1_X0
+@@ -523,6 +550,9 @@
+ 	mov		x21, #0
+ 
+ #if defined(SWEET)
++	/* RED: start_first_cpu entry, before any mapping. */
++	SWEET_BREADCRUMB 0x90000000, 0xFFFF0000, 0
++	SWEET_BREADCRUMB 0x9c000000, 0xFFFF0000, 0
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed.
+ 	 * Use the real GOP framebuffer from boot_args->Video[0]; the cepheus
+ 	 * UEFI handoff reports 0x90000000, not the old 0x9c000000 literal. */
+@@ -549,8 +579,13 @@
+ #endif
+ 
+ 	// Set low reset vector before attempting any loads
++#if defined(SWEET)
++	adrp	x0, EXT(SweetEarlyVectorBase)@page
++	add		x0, x0, EXT(SweetEarlyVectorBase)@pageoff
++#else
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
++#endif
+ 	MSR_VBAR_EL1_X0
+ 
+ 
+@@ -709,12 +744,18 @@
+ 	adrp	x14, EXT(sweet_early_fb_pa)@page
+ 	add		x14, x14, EXT(sweet_early_fb_pa)@pageoff
+ 	str		x10, [x14]
++	adrp	x14, EXT(sweet_early_display)@page
++	add		x14, x14, EXT(sweet_early_display)@pageoff
++	str		x10, [x14]
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++	/* GREEN: both bootstrap mappings and the real GOP block are installed. */
++	SWEET_BREADCRUMB 0x90000000, 0xFF00FF00, 64
++	SWEET_BREADCRUMB 0x9c000000, 0xFF00FF00, 64
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+@@ -837,8 +878,13 @@
+ 
+ 	cbnz		x21, 1f
+ #endif /* __ARM_KERNEL_PROTECT__ */
++#if defined(SWEET)
++	adrp	x0, EXT(SweetEarlyVectorBase)@page
++	add		x0, x0, EXT(SweetEarlyVectorBase)@pageoff
++#else
+ 	adrp	x0, EXT(ExceptionVectorsBase)@page			// Load exception vectors base address
+ 	add		x0, x0, EXT(ExceptionVectorsBase)@pageoff
++#endif
+ 	add		x0, x0, x22									// Convert exception vector address to KVA
+ 	sub		x0, x0, x23
+ 1:
+@@ -927,6 +973,311 @@
+ 	// Branch to the trampoline
+ 	br		x0
+ 
++
++#if defined(SWEET)
++/*
++ * Early diagnostic exception vectors.  Installed before MMU is enabled and
++ * kept active across arm_vm_init().  Every vector enters the dumper, which
++ * reads ESR_EL1/FAR_EL1/ELR_EL1, paints them at the top-left of the
++ * framebuffer in large hex digits, and stops.  It uses no stack, so it also
++ * works before SP is initialized.
++ */
++	.align 12, 0
++	.globl EXT(SweetEarlyVectorBase)
++LEXT(SweetEarlyVectorBase)
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++	b	Lsweet_early_exception_dump
++	.align 7
++
++	.align 2
++Lsweet_early_exception_dump:
++	msr		DAIFSet, #0xf
++	mrs		x19, ESR_EL1
++	mrs		x20, FAR_EL1
++	mrs		x21, ELR_EL1
++	mrs		x23, SCTLR_EL1
++	adrp	x0, EXT(sweet_early_display)@page
++	add		x0, x0, EXT(sweet_early_display)@pageoff
++	ldr		x24, [x0]
++	tbz		x23, #0, Lsweet_exc_pre_mmu
++	bl		Lsweet_exc_render
++	b		Lsweet_exc_hang
++Lsweet_exc_pre_mmu:
++	/* MMU is still off: paint both candidate GOP physical addresses. */
++	MOV64	x24, 0x90000000
++	bl		Lsweet_exc_render
++	MOV64	x24, 0x9c000000
++	bl		Lsweet_exc_render
++Lsweet_exc_hang:
++	dsb		sy
++	b		Lsweet_exc_hang
++
++/*
++ * Render three rows: "ESR xxxxxxxxxxxxxxxx" (white),
++ * "FAR xxxxxxxxxxxxxxxx" (yellow), "ELR xxxxxxxxxxxxxxxx" (cyan).
++ * x19/x20/x21 hold the values, x24 is the framebuffer base, x29 saves LR.
++ */
++	.align 2
++Lsweet_exc_render:
++	mov		x29, lr
++	/* Clear x=0..767, y=36..203 to black. */
++	MOV64	x4, 0xFF000000
++	mov		x7, #4320
++	mov		x5, #36
++	mul		x5, x5, x7
++	add		x5, x5, x24
++	mov		x8, #168
++Lsweet_exc_clr_row:
++	mov		x9, #768
++	mov		x10, x5
++Lsweet_exc_clr_col:
++	str		w4, [x10], #4
++	subs	x9, x9, #1
++	b.ne	Lsweet_exc_clr_col
++	add		x5, x5, x7
++	subs	x8, x8, #1
++	b.ne	Lsweet_exc_clr_row
++	/* ESR row */
++	MOV64	x3, 0xFFFFFFFF
++	MOV64	x4, 0xFF000000
++	adr		x0, Lsweet_exc_str_esr
++	mov		x1, #16
++	mov		x2, #44
++	bl		Lsweet_exc_draw_string
++	mov		x0, x19
++	bl		Lsweet_exc_draw_hex
++	/* FAR row */
++	MOV64	x3, 0xFFFFFF00
++	MOV64	x4, 0xFF000000
++	adr		x0, Lsweet_exc_str_far
++	mov		x1, #16
++	mov		x2, #100
++	bl		Lsweet_exc_draw_string
++	mov		x0, x20
++	bl		Lsweet_exc_draw_hex
++	/* ELR row */
++	MOV64	x3, 0xFF00FFFF
++	MOV64	x4, 0xFF000000
++	adr		x0, Lsweet_exc_str_elr
++	mov		x1, #16
++	mov		x2, #156
++	bl		Lsweet_exc_draw_string
++	mov		x0, x21
++	bl		Lsweet_exc_draw_hex
++	/* Clean the painted panel lines so a write-back alias reaches DRAM. */
++	mov		x7, #4320
++	mov		x5, #36
++	mul		x5, x5, x7
++	add		x5, x5, x24
++	mov		x8, #168
++Lsweet_exc_clean_row:
++	mov		x6, x5
++	add		x9, x5, #3072
++Lsweet_exc_clean_line:
++	dc		cvac, x6
++	add		x6, x6, #64
++	cmp		x6, x9
++	b.lo	Lsweet_exc_clean_line
++	add		x5, x5, x7
++	subs	x8, x8, #1
++	b.ne	Lsweet_exc_clean_row
++	dsb		sy
++	mov		lr, x29
++	ret
++
++/*
++ * Draw NUL-terminated label at pixel (x1,x2).  Supports '0'-'9', 'A'-'F',
++ * plus 'S'->16, 'R'->17, 'L'->18 for the labels; space advances one cell.
++ * Preserves x2,x3,x4 and advances x1.
++ */
++	.align 2
++Lsweet_exc_draw_string:
++	mov		x22, lr
++	mov		x25, x0
++	adr		x26, Lsweet_exc_hex_font
++Lsweet_exc_s_loop:
++	ldrb	w5, [x25], #1
++	cbz		w5, Lsweet_exc_s_done
++	cmp		w5, #0x20
++	b.ne	Lsweet_exc_s_glyph
++	add		x1, x1, #36
++	b		Lsweet_exc_s_loop
++Lsweet_exc_s_glyph:
++	cmp		w5, #0x30
++	b.lo	Lsweet_exc_s_extra
++	cmp		w5, #0x39
++	b.hi	Lsweet_exc_s_alpha
++	sub		w6, w5, #0x30
++	b		Lsweet_exc_s_have
++Lsweet_exc_s_alpha:
++	cmp		w5, #0x41
++	b.lo	Lsweet_exc_s_extra
++	cmp		w5, #0x46
++	b.hi		Lsweet_exc_s_extra
++	sub		w6, w5, #0x41
++	add		w6, w6, #10
++	b		Lsweet_exc_s_have
++Lsweet_exc_s_extra:
++	cmp		w5, #0x53			// 'S'
++	b.ne	Lsweet_exc_s_r
++	mov		w6, #16
++	b		Lsweet_exc_s_have
++Lsweet_exc_s_r:
++	cmp		w5, #0x52			// 'R'
++	b.ne	Lsweet_exc_s_l
++	mov		w6, #17
++	b		Lsweet_exc_s_have
++Lsweet_exc_s_l:
++	cmp		w5, #0x4c			// 'L'
++	b.ne		Lsweet_exc_s_loop
++	mov		w6, #18
++Lsweet_exc_s_have:
++	add		x0, x26, x6, lsl #3
++	bl		Lsweet_exc_draw_glyph
++	add		x1, x1, #36
++	b		Lsweet_exc_s_loop
++Lsweet_exc_s_done:
++	mov		lr, x22
++	ret
++
++/*
++ * Draw 64-bit value x0 as 16 hex digits at pixel (x1,x2).
++ * Preserves x2,x3,x4 and advances x1.
++ */
++	.align 2
++Lsweet_exc_draw_hex:
++	mov		x22, lr
++	mov		x25, x0
++	mov		x26, #16
++	adr		x27, Lsweet_exc_hex_font
++	mov		x28, #60
++Lsweet_exc_h_loop:
++	lsr		x6, x25, x28
++	and		w6, w6, #0xF
++	add		x0, x27, x6, lsl #3
++	bl		Lsweet_exc_draw_glyph
++	add		x1, x1, #36
++	subs	x26, x26, #1
++	b.eq	Lsweet_exc_h_done
++	subs	x28, x28, #4
++	b		Lsweet_exc_h_loop
++Lsweet_exc_h_done:
++	mov		lr, x22
++	ret
++
++/*
++ * Draw one 5x7 glyph, scaled 6x, at pixel (x1,x2).  Glyph rows use bit 4
++ * as the leftmost pixel.  Preserves x1-x4 and x19-x29.
++ */
++	.align 2
++Lsweet_exc_draw_glyph:
++	mov		x7, #4320
++	mul		x5, x2, x7
++	add		x5, x5, x24
++	add		x5, x5, x1, lsl #2
++	mov		x9, #25920
++	mov		x12, x5
++	mov		x8, #7
++Lsweet_exc_g_row:
++	ldrb	w10, [x0], #1
++	mov		x15, x12
++	mov		x11, #5
++Lsweet_exc_g_col:
++	tst		w10, #0x10
++	csel	w14, w3, w4, ne
++	mov		x16, x15
++	mov		x18, #6
++Lsweet_exc_g_sy:
++	str		w14, [x16]
++	str		w14, [x16, #4]
++	str		w14, [x16, #8]
++	str		w14, [x16, #12]
++	str		w14, [x16, #16]
++	str		w14, [x16, #20]
++	add		x16, x16, x7
++	subs	x18, x18, #1
++	b.ne	Lsweet_exc_g_sy
++	add		x15, x15, #24
++	lsl		w10, w10, #1
++	subs	x11, x11, #1
++	b.ne	Lsweet_exc_g_col
++	add		x12, x12, x9
++	subs	x8, x8, #1
++	b.ne	Lsweet_exc_g_row
++	ret
++
++/* Called from arm_init.c after arm_vm_init returns: restore real vectors. */
++	.align 2
++	.globl EXT(sweet_early_restore_vectors)
++LEXT(sweet_early_restore_vectors)
++	adrp	x0, EXT(ExceptionVectorsBase)@page
++	add		x0, x0, EXT(ExceptionVectorsBase)@pageoff
++	msr		VBAR_EL1, x0
++	isb
++	ret
++
++	.align 2
++Lsweet_exc_str_esr:
++	.asciz "ESR "
++Lsweet_exc_str_far:
++	.asciz "FAR "
++Lsweet_exc_str_elr:
++	.asciz "ELR "
++
++	.align 3
++Lsweet_exc_hex_font:
++	/* 0-9 */
++	.byte 0x0E,0x11,0x13,0x15,0x19,0x11,0x0E,0
++	.byte 0x04,0x0C,0x04,0x04,0x04,0x04,0x0E,0
++	.byte 0x0E,0x11,0x01,0x02,0x04,0x08,0x1F,0
++	.byte 0x1F,0x02,0x04,0x02,0x01,0x11,0x0E,0
++	.byte 0x02,0x06,0x0A,0x12,0x1F,0x02,0x02,0
++	.byte 0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E,0
++	.byte 0x06,0x08,0x10,0x1E,0x11,0x11,0x0E,0
++	.byte 0x1F,0x01,0x02,0x04,0x08,0x08,0x08,0
++	.byte 0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E,0
++	.byte 0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C,0
++	/* A-F */
++	.byte 0x0E,0x11,0x11,0x1F,0x11,0x11,0x11,0
++	.byte 0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E,0
++	.byte 0x0E,0x11,0x10,0x10,0x10,0x11,0x0E,0
++	.byte 0x1E,0x11,0x11,0x11,0x11,0x11,0x1E,0
++	.byte 0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F,0
++	.byte 0x1F,0x10,0x10,0x1E,0x10,0x10,0x10,0
++	/* 16 S, 17 R, 18 L */
++	.byte 0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E,0
++	.byte 0x1E,0x11,0x11,0x1E,0x14,0x12,0x11,0
++	.byte 0x10,0x10,0x10,0x10,0x10,0x10,0x1F,0
++#endif /* SWEET */
+ /*
+  * V=P to KVA trampoline.
+  *	x0 - KVA of cpu data pointer
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -21,6 +21,8 @@
+ #define EARLY_BLOCK_SIZE 0x2000000ull
+ /* start.s fills this from boot_args->Video[0] before early C runs. */
+ uint64_t sweet_early_fb_pa = EARLY_BLOCK_PA;
++/* Current VA/PA of the framebuffer for the early exception dumper. */
++volatile uint64_t sweet_early_display = EARLY_BLOCK_PA;
+ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)EARLY_BLOCK_PA;
+ static unsigned int early_width = 1080u, early_height = 2400u, early_stride = 4320u / 4;
+ static uint64_t early_off;
+@@ -199,6 +201,40 @@
+ 	kprintf("%s", early_ring);
+ }
+ 
++static void
++sweet_early_block(volatile uint32_t *fb, uint32_t color, unsigned int xoff)
++{
++	for (unsigned int y = 0; y < 32; y++) {
++		volatile uint32_t *line = fb + y * EARLY_STRIDE + xoff;
++		for (unsigned int x = 0; x < 64; x++) {
++			line[x] = color;
++		}
++	}
++	/* The early alias is write-back on this SoC: clean every line of the
++	 * top 32 rows so the block reaches DRAM even if the PTE is write-back. */
++	uintptr_t p = (uintptr_t)fb & ~(uintptr_t)63;
++	uintptr_t end = ((uintptr_t)fb + 32u * EARLY_STRIDE * 4u + 63u) & ~(uintptr_t)63;
++	for (; p < end; p += 64) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* BLUE: called before arm_vm_init, still on bootstrap V=P. */
++void
++sweet_early_breadcrumb(uint32_t color, unsigned int index)
++{
++	sweet_early_block((volatile uint32_t *)(uintptr_t)sweet_early_fb_pa,
++	    color, index * 64);
++}
++
++/* MAGENTA: called after arm_vm_init, early_fb is the final TTBR1 alias. */
++void
++sweet_early_breadcrumb_final(uint32_t color, unsigned int index)
++{
++	sweet_early_block(EARLY_FB, color, index * 64);
++}
++
+ void
+ sweet_early_set_video(uint64_t pa, uint64_t width, uint64_t height, uint64_t rowbytes)
+ {
+@@ -213,6 +249,7 @@
+ 	early_stride = (unsigned int)(rowbytes / 4);
+ 	early_fb = (volatile uint32_t *)(uintptr_t)pa; /* bootstrap V=P */
+ 	sweet_early_fb_pa = pa;
++	sweet_early_display = pa;
+ }
+ 
+ void
+@@ -220,6 +257,7 @@
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ 	early_fb = (volatile uint32_t *)(uintptr_t)(base + early_off);
++	sweet_early_display = base + early_off;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -8,7 +8,11 @@
+ 
+ #if defined(SWEET)
+ extern uint64_t sweet_early_fb_pa;
++extern volatile uint64_t sweet_early_display;
+ void sweet_early_mark(unsigned int stage, const char *label);
++void sweet_early_breadcrumb(uint32_t color, unsigned int index);
++void sweet_early_breadcrumb_final(uint32_t color, unsigned int index);
++void sweet_early_restore_vectors(void);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -574,8 +574,11 @@
+ 	gDramSize = *dram_size;
+ 
+ 
++	sweet_early_breadcrumb(0xFF0000FFu, 2);
+ 	sweet_early_mark(7, "entering arm_vm_init");
+ 	arm_vm_init(xmaxmem, args);
++	sweet_early_breadcrumb_final(0xFFFF00FFu, 3);
++	sweet_early_restore_vectors();
+ 	sweet_early_mark(15, "arm_vm_init returned");
+ 
+ 	if (debug_boot_arg) {

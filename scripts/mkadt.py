@@ -75,13 +75,31 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, owned_memory_size=None):
+def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, owned_memory_size=None,
+          wifi_mac=None, canvas_w=1125, canvas_h=2436, display_scale=3):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     dram_size overrides the profile's kernel RAM size (e.g. 0x180000000 on an 8 GB guacamole).
-    owned_memory_size emits /chosen/darwinboot-memory-size for the contiguous kernel window."""
+    owned_memory_size emits /chosen/darwinboot-memory-size for the contiguous kernel window.
+    wifi_mac optionally emits /chosen/mac-address-wifi0 (6-byte locally administered unicast MAC).
+    canvas_w/canvas_h/display_scale select the CoreAnimation render target; 750x1624@2x is
+    the same 375x812-point iPhone X layout with 2.25x fewer pixels than 1125x2436@3x."""
     if owned_memory_size is not None and (
             not 0x10000000 <= owned_memory_size <= 0x200000000 or owned_memory_size & 0x1FFFFF):
         raise SystemExit('owned-memory-size must be 256 MiB..8 GiB in 2 MiB steps')
+    wifi_mac_bytes = None
+    if wifi_mac is not None:
+        if isinstance(wifi_mac, (bytes, bytearray)):
+            wifi_mac_bytes = bytes(wifi_mac)
+        else:
+            parts = str(wifi_mac).split(':')
+            if len(parts) != 6 or any(len(p) != 2 for p in parts):
+                raise SystemExit('wifi-addr must be 6 hex bytes like 02:11:22:33:44:55')
+            try:
+                wifi_mac_bytes = bytes(int(p, 16) for p in parts)
+            except ValueError:
+                raise SystemExit(f'invalid wifi-addr: {wifi_mac}')
+        if len(wifi_mac_bytes) != 6 or (wifi_mac_bytes[0] & 0x03) != 0x02:
+            raise SystemExit(f'wifi-addr must be a locally administered unicast MAC (02:..): {wifi_mac}')
     dev = devices.get(device)
     phys_base, mem_size = (dev['high_phys_base'], dev['high_mem_size']) if highmem else (dev['phys_base'], dev['mem_size'])
     if dram_size is not None:
@@ -119,7 +137,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
-        ('display-scale', u32(3)),
+        ('display-scale', u32(display_scale)),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
@@ -135,6 +153,10 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
         ('effective-security-mode-sep', u32(1)),
+        # Optional isolation-test property: MobileGestalt's Wi-Fi address.
+        # Without it MobileGestalt waits for an IONetworkController (there is
+        # no Wi-Fi driver) and lsd's first-boot LaunchServices seed stalls.
+        *([('mac-address-wifi0', wifi_mac_bytes)] if wifi_mac_bytes else []),
     ], [node('memory-map', [ph()]),
         # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
         # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel
@@ -208,17 +230,34 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1125)),
-            ('canvas-height', u32(2436)),
+            ('canvas-width', u32(canvas_w)),
+            ('canvas-height', u32(canvas_h)),
         ])])
 
-    fbcon = node('sweet-fbcon', [
-        ph(),
-        ('reg', u64(fb, fb_size)),
-        ('width', u32(dev['fb_w'])),
-        ('height', u32(dev['fb_h'])),
-        ('stride', u32(dev['fb_stride'])),
-    ])
+    # The early pe_serial fbcon bypasses the VM allocator (it runs before
+    # STARTUP_SUB_KMEM) and maps this node through pmap_map_bd().  On the
+    # ARM_LARGE_MEMORY xnu-11215 build only the 32 MiB L1 block containing
+    # dynamic_memory_begin is pre-mapped, so a full 36 MiB splash mapping
+    # crosses into an empty L1 entry and panics.  Map only the top of the
+    # splash for the early console; the real SweetFramebuffer uses
+    # boot_args->Video for the full panel.
+    #
+    # CEPHESUS_NO_FBCON=1 omits the node entirely for isolation boots: no
+    # early pmap_map_bd() mapping at all, while SweetFramebuffer still uses
+    # boot_args->Video.
+    fbcon = None
+    if not os.environ.get('CEPHESUS_NO_FBCON'):
+        fbcon_size = min(fb_size, dev.get('fbcon_size', fb_size))
+        fbcon_height = dev['fb_h']
+        if fbcon_size < fb_size:
+            fbcon_height = max(32, min(fbcon_height, fbcon_size // dev['fb_stride']))
+        fbcon = node('sweet-fbcon', [
+            ph(),
+            ('reg', u64(fb, fbcon_size)),
+            ('width', u32(dev['fb_w'])),
+            ('height', u32(fbcon_height)),
+            ('stride', u32(dev['fb_stride'])),
+        ])
 
     # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
     ufs = node('sweet-ufs', [
@@ -262,7 +301,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io] + ([fbcon] if fbcon is not None else []) + [buttons] + product + ([] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
@@ -277,6 +316,12 @@ if __name__ == '__main__':
                     help='override the kernel RAM size, e.g. 0x180000000 for an 8 GB guacamole')
     ap.add_argument('--owned-memory-size', type=lambda s: int(s, 0), default=None,
                     help='DarwinBoot contiguous window in bytes (256 MiB..8 GiB, 2 MiB steps)')
+    ap.add_argument('--wifi-addr', default=None, metavar='02:xx:xx:xx:xx:xx',
+                    help='optional /chosen/mac-address-wifi0 (locally administered unicast MAC)')
+    ap.add_argument('--canvas', default=None, metavar='WxH',
+                    help='CoreAnimation canvas, e.g. 750x1624 (default 1125x2436)')
+    ap.add_argument('--display-scale', type=int, choices=(2, 3), default=3,
+                    help='MobileGestalt display scale (2 or 3, default 3)')
     ap.add_argument('--dump', action='store_true')
     args = ap.parse_args()
     if args.dump and os.path.exists(args.out):
@@ -284,8 +329,16 @@ if __name__ == '__main__':
         adt.dump(adt.parse(blob)[0])
         print(f'{args.out}: {len(blob)} bytes (existing file, not rebuilt)', file=sys.stderr)
         sys.exit(0)
+    canvas_w, canvas_h = 1125, 2436
+    if args.canvas:
+        try:
+            canvas_w, canvas_h = (int(v, 0) for v in args.canvas.lower().split('x'))
+        except ValueError:
+            raise SystemExit(f'invalid --canvas {args.canvas!r}; expected WxH, e.g. 750x1624')
     root = build(qemu=args.qemu, highmem=args.highmem, device=args.device,
-                 dram_size=args.dram_size, owned_memory_size=args.owned_memory_size)
+                 dram_size=args.dram_size, owned_memory_size=args.owned_memory_size,
+                 wifi_mac=args.wifi_addr, canvas_w=canvas_w, canvas_h=canvas_h,
+                 display_scale=args.display_scale)
     blob = adt.serialize(root)
     open(args.out, 'wb').write(blob)
     if args.dump:

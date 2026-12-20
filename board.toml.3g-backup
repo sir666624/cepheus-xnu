@@ -1,0 +1,142 @@
+# Xiaomi Mi 9 (cepheus, SM8150) device repository for UniXNU.
+# Forked from JohnLeeeeeee678/UniXNU-raphael (Redmi K20 Pro, same SM8150).
+#
+# cepheus is the SAME SM8150 SoC as OnePlus 7 Pro (guacamole), Redmi K20 Pro
+# (raphael) and Xiaomi Pad 5 (nabu). The XNU kernel and the Project Aloha UEFI
+# are reused from the proven guacamole SM8150 bring-up (which reached iOS
+# 16.7.16 userland); only the device tree (cepheus.dtb) and the Apple Device
+# Tree (ADT) device profile differ. Because the silicon is identical, cepheus
+# reuses guacamole's exact kernel build -> NO per-device kernel defconfig.
+#
+# Every hardware number below was measured on the real phone (2026-10-31,
+# serial 67eea163, hwversion 1.9.2, CN, MP):
+#   /proc/meminfo MemTotal = 7655356 kB -> 8 GiB variant (Explorer edition)
+#   /sys/firmware/fdt (live FDT, 646932 B) -> /memory reg, reserved-memory,
+#       fts@49 touch node, cont_splash_region
+#   /sys/block/sda/sda31/{start,size} -> userdata geometry
+#
+# The payload volume label is kept as "GUACESP" because the patched UniXNU
+# firmware discovers the config by that label; it is cosmetic.
+
+[board]
+name = "cepheus"
+soc = "SM8150"
+description = "Xiaomi Mi 9 (cepheus)"
+kit = "cepheus"
+
+[firmware]
+config = "cepheus"
+dsc = "Platforms/SurfaceDuo1Pkg/SurfaceDuo1NoSb.dsc"
+fd = "Build/SurfaceDuo1Pkg/{target}_CLANGPDB/FV/SM8150_EFI.fd"
+submodules = []
+packages = [
+  "{uefi}/Platforms",
+  "{uefi}/Common/MU",
+  "{uefi}/Common/MU_OEM_SAMPLE",
+  "{uefi}/Features/DFCI",
+  "{uefi}/Features/CONFIG",
+  "{uefi}/Binaries",
+  "{uefi}/Silicon/QC/Sm8150",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+]
+
+[firmware.defines]
+TARGET_DEVICE = "xiaomi-cepheus"
+FDT = "cepheus.dtb"
+SHARED_CRYPTO_PATH = "{edk2}/CryptoPkg/Binaries/edk2-basecrypto-driver-bin_extdep"
+CONF_AUTOGEN_INCLUDE_PATH = "{uefi}/Common/MU/AndromedaPkg/Include"
+MU_SCHEMA_DIR = "{uefi}/Common/MU/AndromedaPkg/CfgData"
+MU_SCHEMA_FILE_NAME = "AndromedaPkgCfgData.xml"
+
+[payload]
+volume = "GUACESP"
+size_mib = 48
+loader = "firmware"
+title = "Xiaomi Mi 9 - XNU"
+# Live FDT /memory (8 GiB unit):
+#   reg = <0x0 0x80000000 0x0 0x3bb00000      # low  bank, ends 0xBBC00000
+#         0x1 0x00000000 0x1 0x00000000      # high bank starts 0x100000000
+#         0x0 0xc0000000 0x0 0xc0000000>     # mid  bank 0xC0000000..0x180000000
+# Note the 52 MiB hole 0xBBC00000..0xC0000000 between the low and mid banks.
+# dram-base stays 0xC0000000 (the contiguous 3 GiB mid bank, carve-out free);
+# dram-size is the total the ADT advertises, i.e. up to the top of DRAM.
+dram_size = "0x200000000"
+# panic_screen = true would run scripts/patch-xnu-entry-probe.py, which the
+# pinned UniXNU commit (b6ae99c) does not ship, so the payload step would fail.
+# Panics are still visible two ways: the screen (sweetfb_noconsole=0) and the
+# USB live log (sweetusb=2). Revisit once that script is available.
+panic_screen = false
+timeout = 3
+kernel_args = [
+  "debug=0x144",
+  "keepsyms=1",
+  "quiet=1",
+  "rd=ufsroot1",
+  "rootrw=1",
+  "ufsrw=1",
+  "amfi=0x80",
+  "cs_enforcement_disable=1",
+  "cpus=8",
+  "unentitled_ios_sim_launch=1",
+  "ignition_level=1",
+  "launchd_unsecure_cache=1",
+  "wdt=-1",
+  "sweetusb=2",
+  "sweetkeys=1",
+  "sweethidtest=10",
+  "sweettouch=0",
+  "sweetfb_noconsole=1",
+  "sweetpanel=0",
+  "sweetfb_hz=30",
+  "sweetgpu=8",
+  "sweetgpuwait=1800",
+  "sweetgpufreq=g",
+  "sweetarm64e=1",
+]
+[payload.adt]
+tool = "scripts/make-cepheus-adt.py"
+unique_chip_id = "required"
+# 3 GiB contiguous kernel-managed window.  xnu-11215's ARM_LARGE_MEMORY
+# pmap only pre-maps one 32 MiB L1 block at dynamic_memory_begin; the early
+# framebuffer serial console must stay inside it (see fbcon_size below).
+# This is NOT the DRAM size; see dram_size.
+owned_memory_size = "0xC0000000"
+
+[bootimg.image]
+base = 0x0
+kernel_offset = 0x8000
+# The ABL adds abl_base (the "Kernel" RAM region at 0x80000000) to these
+# offsets. 0x800000 puts the 64 MiB payload at 0x80800000-0x84800000, inside
+# the reserved Kernel region (ends 0x82A00000 is too small for 64 MiB, so we
+# use the documented guacamole placement that the ABL accepts).
+ramdisk_offset = 0x800000
+abl_base = 0x80000000
+tags_offset = 0x100
+pagesize = 4096
+header_version = 0
+
+[ipsw]
+# `url = ""` 时使用 workflow 的 --ipsw 本地路径。
+url = ""
+product = "iPhone10,3"
+version = "16.7.16"
+build = "20H392"
+# 待用户提供 IPSW 后由 scripts/parse-ipsw.py 解析 BuildManifest.plist 补全。
+device_class = ""
+board_id = 0x0000
+chip_id = 0x0000
+fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+[ipsw.sha256]
+# 可选：拿到 IPSW 后由 parse-ipsw.py 或人工填入成员 SHA256。
+
+[userdata]
+first_lba = 0x7C000
+last_lba = 0x1C47FFA    # 128 GB 版本的实际 LBA
+lba_bytes = 4096
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+]

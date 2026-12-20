@@ -1,0 +1,300 @@
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -23,10 +23,10 @@
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+-static uint32_t sweet_cpus_registered;
+-/* Secondaries must not be booted before the boot CPU is registered and booted. */
++/* IOKit has matched these nubs, but startAll() has not handed them to the
++ * scheduler yet.  Secondaries are registered one at a time so that the first
++ * dead CPU leaves only a simple, contiguous live prefix behind. */
+ static SweetCPU *sweet_pending[MAX_CPUS];
+-static uint32_t sweet_boot_registered;
+ 
+ /* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
+ static int32_t
+@@ -50,7 +50,6 @@
+ public:
+ 	/* xnu-11215: ml_processor_register() boots the processor itself (processor_boot) */
+ 	bool registerWithKernel(const ml_topology_cpu_t *cpu);
+-	static void registerPending(void);
+ 	static void startAll(void *arg, wait_result_t result);
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+@@ -98,25 +97,9 @@
+ 		return registerWithKernel(cpu);
+ 	}
+ 	__atomic_store_n(&sweet_pending[cpu->cpu_id], this, __ATOMIC_RELEASE);
+-	if (__atomic_load_n(&sweet_boot_registered, __ATOMIC_ACQUIRE)) {
+-		registerPending();
+-	}
+ 	return true;
+ }
+ 
+-/* Register (and, on xnu-11215, boot) every secondary whose start() has run, exactly once. */
+-void
+-SweetCPU::registerPending(void)
+-{
+-	const ml_topology_info_t *topology = ml_get_topology_info();
+-	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+-		SweetCPU *c = __atomic_exchange_n(&sweet_pending[i], (SweetCPU *)NULL, __ATOMIC_ACQ_REL);
+-		if (c != NULL && !c->registerWithKernel(&topology->cpus[i])) {
+-			panic("SWEET CPU: cpu=%u registration failed", i);
+-		}
+-	}
+-}
+-
+ bool
+ SweetCPU::registerWithKernel(const ml_topology_cpu_t *cpu)
+ {
+@@ -134,7 +117,13 @@
+ 	perfmon_interrupt_handler_func pmi_handler = NULL;
+ 	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
+ 	if (result != KERN_SUCCESS) {
+-		panic("SWEET CPU: ml_processor_register failed: %d", result);
++		IOLog("SWEET CPU: cpu=%u ml_processor_register failed: %d\n",
++		    cpu->cpu_id, result);
++		/* The boot CPU cannot be lost; a secondary is abandoned by startAll(). */
++		if (cpu == topology->boot_cpu) {
++			panic("SWEET CPU: boot CPU registration failed: %d", result);
++		}
++		return false;
+ 	}
+ 	if (pmi_handler != NULL) {
+ 		panic("SWEET CPU: PMI routing is not implemented");
+@@ -142,10 +131,7 @@
+ 
+ 	registerService();
+ 	__atomic_store_n(&sweet_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
+-	__atomic_add_fetch(&sweet_cpus_registered, 1, __ATOMIC_ACQ_REL);
+ 	if (cpu == topology->boot_cpu) {
+-		__atomic_store_n(&sweet_boot_registered, 1, __ATOMIC_RELEASE);
+-		registerPending();
+ 		thread_t thread;
+ 		result = kernel_thread_start(&SweetCPU::startAll, NULL, &thread);
+ 		if (result != KERN_SUCCESS) {
+@@ -153,7 +139,7 @@
+ 		}
+ 		thread_deallocate(thread);
+ 	}
+-		return true;
++	return true;
+ }
+ 
+ /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
+@@ -166,47 +152,87 @@
+ 	IOLog("SWEET CPU: requested=%u selected=%u (limit=%u)\n",
+ 	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
+ 
+-	uint64_t deadline;
+-	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
+-	while (__atomic_load_n(&sweet_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
+-		if (mach_absolute_time() > deadline) {
+-			for (unsigned int i = 0; i < topology->num_cpus; i++) {
+-				if (__atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE) == NULL) {
+-					IOLog("SWEET CPU: cpu=%u NOT registered (IOKit matching timeout)\n", i);
+-				}
+-			}
+-			panic("SWEET CPU: CPU registration timeout");
+-		}
+-		IOSleep(1);
+-	}
+ 	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
+ 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+ 		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
+ 	}
+-	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+-		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+-		/* xnu-11215: ml_processor_register() already called processor_boot() for this
+-		 * CPU (processor_start is a no-op for kexts); wait for it to come alive. */
++
++	/*
++	 * Bring up secondaries one at a time, in logical order, and stop at the
++	 * first failure.  The scheduler requires logical_cpu_max to equal the
++	 * number of online cores below it, and check_all_cpus_are_done_starting()
++	 * walks every ID below that limit, so a dead CPU in the middle cannot be
++	 * represented.  Never start CPUs beyond the first dead one: they could
++	 * reach processor_up() after sched_cpu_init_completed() and corrupt its
++	 * online-core accounting.
++	 */
++	unsigned int alive = 1; /* CPU0 runs this thread and is already online */
++	unsigned int failed = 0;
++
++	for (unsigned int i = 1; i < topology->num_cpus; i++) {
++		uint64_t deadline;
++		SweetCPU *cpu;
++
++		/* IOKit matching of the remaining CPU nubs is asynchronous. */
++		nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
++		while ((cpu = __atomic_load_n(&sweet_pending[i], __ATOMIC_ACQUIRE)) == NULL) {
++			if (mach_absolute_time() > deadline) {
++				IOLog("SWEET CPU: cpu=%u NOT registered (IOKit matching timeout)\n", i);
++				failed = i;
++				goto done;
++			}
++			IOSleep(1);
++		}
++		__atomic_store_n(&sweet_pending[i], (SweetCPU *)NULL, __ATOMIC_RELEASE);
++
++		if (!cpu->registerWithKernel(&topology->cpus[i])) {
++			IOLog("SWEET CPU: cpu=%u registration failed\n", i);
++			failed = i;
++			goto done;
++		}
++
++		/* xnu-11215: ml_processor_register() already PSCI_ON'd this CPU
++		 * (processor_start is a no-op for kexts).  Wait for initCPU() to
++		 * publish and for its GIC SGI target to become usable. */
+ 		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !sweet_cpu_signal_is_enabled(i)) {
+ 			if (mach_absolute_time() > deadline) {
+ 				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
+ 				    i, topology->cpus[i].phys_id);
+-				panic("SWEET CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
++				failed = i;
++				goto done;
+ 			}
+ 			IOSleep(1);
+ 		}
+ 		IOLog("SWEET CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
+ 		    i, topology->cpus[i].phys_id);
++		alive++;
++	}
++
++done:
++	if (failed != 0) {
++		/*
++		 * Keep the contiguous live prefix CPU0..failed-1 and leave the
++		 * failed CPU (and every higher one) unregistered.  The machine
++		 * layer clamps logical_cpu_max/real_ncpus, which also makes
++		 * ml_cpu_init_completed() stop waiting at the dead CPU.
++		 */
++		ml_sweet_limit_logical_cpus(alive);
++		IOLog("SWEET CPU: cpu=%u abandoned; degraded to %u logical CPU%s; continuing\n",
++		    failed, alive, alive == 1 ? "" : "s");
++	}
++
++	if (__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE) == NULL) {
++		panic("SWEET CPU: boot CPU was not registered");
+ 	}
+-	/* Publish exactly once, after every selected CPU has completed initCPU(). */
++	/* Publish exactly once, after every live CPU has completed initCPU(). */
+ 	ml_cpu_init_completed();
+ 	__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
+ 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+-	    topology->num_cpus, topology->num_cpus);
++	    alive, topology->num_cpus);
+ 	thread_terminate(current_thread());
+ }
+ 
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -719,6 +719,10 @@
+ void ml_set_max_cpus(
+ 	unsigned int max_cpus);
+ 
++/* Sweet: keep only the contiguous live CPUs after a secondary bring-up failure */
++void ml_sweet_limit_logical_cpus(
++	unsigned int ncpus);
++
+ /* Return the maximum number of CPUs set by ml_set_max_cpus(), waiting if necessary */
+ unsigned int ml_wait_max_cpus(
+ 	void);
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -758,6 +758,27 @@
+ }
+ 
+ /*
++ * Sweet CPU bring-up fallback.  The scheduler requires logical_cpu_max to
++ * match the number of online cores, and ml_processor_register() bumps
++ * real_ncpus even when the secondary never reaches initCPU().  Keep only the
++ * contiguous live prefix when a secondary has to be abandoned.  Must be
++ * called before ml_cpu_init_completed().
++ */
++void
++ml_sweet_limit_logical_cpus(unsigned int ncpus)
++{
++	if (ncpus == 0) {
++		ncpus = 1;
++	}
++	if ((integer_t)ncpus < machine_info.logical_cpu_max) {
++		machine_info.logical_cpu_max = (integer_t)ncpus;
++	}
++	if (real_ncpus > ncpus) {
++		real_ncpus = ncpus;
++	}
++}
++
++/*
+  * These are called from the machine-independent routine cpu_up()
+  * to perform machine-dependent info updates.
+  *
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -65,6 +65,20 @@
+ 	b.ne	1b
+ 	dsb		sy
+ .endm
++
++/*
++ * Same block, but only from a secondary CPU.  CPU0 also passes through
++ * common_start (and the MMU-enable code), so unfiltered markers there would
++ * not prove that CPU1 ever ran.  Bits [15:0] of MPIDR_EL1 are Aff1:Aff0 and
++ * are zero for the boot CPU.
++ */
++.macro SWEET_SECONDARY_BREADCRUMB base, color, xoff
++	mrs		x0, MPIDR_EL1
++	and		x0, x0, #0xffff
++	cbz		x0, Lsweet_secondary_skip_\@
++	SWEET_BREADCRUMB \base, \color, \xoff
++Lsweet_secondary_skip_\@:
++.endm
+ #endif
+ 
+ 
+@@ -324,6 +338,9 @@
+ 	.align 2
+ 	.globl EXT(sweet_secondary_entry)
+ LEXT(sweet_secondary_entry)
++	/* YELLOW at x=256: the PSCI CPU_ON entry point was reached. */
++	SWEET_SECONDARY_BREADCRUMB 0x90000000, 0xFFFFFF00, 256
++	SWEET_SECONDARY_BREADCRUMB 0x9c000000, 0xFFFFFF00, 256
+ 	msr		DAIFSet, #0xf
+ 	mrs		x1, CurrentEL
+ 	cmp		x1, #0x4
+@@ -360,6 +377,9 @@
+ Lsweet_secondary_bad_el:
+ 	b		.
+ Lsweet_secondary_el1:
++	/* CYAN at x=320: running at EL1, directly or after the EL2 eret. */
++	SWEET_SECONDARY_BREADCRUMB 0x90000000, 0xFF00FFFF, 320
++	SWEET_SECONDARY_BREADCRUMB 0x9c000000, 0xFF00FFFF, 320
+ 	/* x0 is deliberately unused; reset_vector selects CPU data by MPIDR. */
+ 	msr		SPSel, #1
+ 	b		EXT(LowResetVectorBase)
+@@ -781,6 +801,9 @@
+  *	TPIDRRO_EL0 - CPU number
+  */
+ common_start:
++	/* ORANGE at x=384: start_cpu setup and reset-vector lookup succeeded. */
++	SWEET_SECONDARY_BREADCRUMB 0x90000000, 0xFFFF8000, 384
++	SWEET_SECONDARY_BREADCRUMB 0x9c000000, 0xFFFF8000, 384
+ 
+ #if HAS_NEX_PG
+ 	mov x19, lr
+@@ -894,6 +917,10 @@
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++	/* WHITE at x=448: TTBR/MAIR/TCR/VBAR are programmed, enabling MMU next. */
++	SWEET_SECONDARY_BREADCRUMB 0x90000000, 0xFFFFFFFF, 448
++	SWEET_SECONDARY_BREADCRUMB 0x9c000000, 0xFFFFFFFF, 448
++
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0

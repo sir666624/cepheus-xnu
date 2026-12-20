@@ -1,0 +1,68 @@
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -102,6 +102,7 @@
+ keys_thread(void *arg, wait_result_t result)
+ {
+ 	int state[3] = {0, 0, 0};
++	uint32_t seen_raw = 0xffffffffu;
+ 	unsigned errors = 0;
+ 	(void)arg;
+ 	(void)result;
+@@ -110,6 +111,14 @@
+ 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 		bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+ 		int now[3] = {!!(pon & 1u), !(gpio & 1u), !!(pon & 2u)};
++		if (pok && gok) {
++			uint32_t raw = ((uint32_t)pon << 8) | gpio;
++			if (raw != seen_raw) {
++				seen_raw = raw;
++				printf("SWEET KEYS: raw pon=%#x gpio=%#x (pon-apid=%u gpio-apid=%u)\n",
++				    pon, gpio, keys_pon_apid, keys_gpio_apid);
++			}
++		}
+ 		if (!pok || !gok) {
+ 			if ((errors++ % 250u) == 0) {
+ 				printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
+@@ -144,8 +153,12 @@
+ 		printf("SWEET KEYS: disabled (sweetkeys=0)\n");
+ 		return;
+ 	}
+-	/* raphael: volume-up is PM8150 GPIO6, SID 0 at 0xc500 (status 0xc510), as on the Poco F1 */
+-	if (sweet_board_beryllium() || sweet_board_raphael()) {
++	/*
++	 * raphael / cepheus (SM8150, PM8150 SID 0): volume-up is GPIO6 at
++	 * 0xc500 (status 0xc510), the same peripheral address as on the Poco F1.
++	 * The sweet default is PM6150L SID 4 (0x4c1), which cepheus does not have.
++	 */
++	if (sweet_board_beryllium() || sweet_board_raphael() || sweet_board_is("xiaomi,cepheus")) {
+ 		keys_gpio_base = 0xc500u;
+ 		keys_gpio_ppid = 0x0c5u;
+ 	}
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -443,6 +443,8 @@
+ 		    _clients ? _clients->getCount() : 0);
+ 		dispatchEvent(event);
+ 		event->release();
++	} else {
++		IOLog("SWEET HID: key 0x%x %s event alloc failed\n", (unsigned)usage, down ? "down" : "up");
+ 	}
+ }
+ 
+@@ -636,9 +638,14 @@
+ 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
+ 	};
+ 
+-	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
+-		gSweetButtons->key(usages[key], down != 0);
++	if (key < 0 || key >= (int)(sizeof(usages) / sizeof(usages[0]))) {
++		return;
++	}
++	if (!gSweetButtons) {
++		IOLog("SWEET HID: key=%d %s dropped: SweetHIDButtons not started\n", key, down ? "down" : "up");
++		return;
+ 	}
++	gSweetButtons->key(usages[key], down != 0);
+ }
+ 
+ extern "C" void

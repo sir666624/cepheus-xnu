@@ -1,0 +1,340 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -76,6 +76,10 @@
+ extern void sweet_cpufreq_max(void);
+ extern void sweet_charger_start(void);
+ extern void sweet_a630_probe(void);
++extern void sweet_stage_mark(unsigned int bit);
++extern void sweet_stage_note(unsigned int bit);
++extern uint32_t sweet_stage_flags_get(void);
++static bool sweet_log_clock_ready;
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -1301,6 +1305,8 @@
+ 	char want[64] = "userdata";
+ 	int error;
+ 
++	sweet_log_clock_ready = true;
++	sweet_stage_mark(1u << 0);      /* console/timestamp clock ready */
+ 	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+ 	    size < 2 * sizeof(uintptr_t)) {
+@@ -1451,6 +1457,7 @@
+ 	sweet_usb_probe();
+ 	sweet_a630_probe();	/* sweetgpu=N, beryllium only, off by default */
+ 	beryllium_wlan_init();      /* boot-arg sweetwlan=N, off by default */
++	sweet_stage_mark(1u << 1);      /* root/UFS ready */
+ 	return 0;
+ }
+ 
+@@ -1477,19 +1484,112 @@
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ static uint64_t _Atomic sweet_log_flushed;
+ static bool _Atomic sweet_log_running;
++static bool sweet_log_bol = true;
+ 
+ /* Called for all console output, any context: never blocks. */
+ void sweet_log_append(const char *c, int size);
+ 
++static void
++sweet_log_raw(const char *c, uint64_t size)
++{
++	if (size == 0) {
++		return;
++	}
++	uint64_t at = os_atomic_add_orig(&sweet_log_total, size, relaxed);
++	for (uint64_t i = 0; i < size; i++) {
++		sweet_log_ring[(at + i) % SWEET_LOG_SIZE] = c[i];
++	}
++}
++
++/* "[t=123 s] " from the boot timebase; t=0 until the BSD root device init runs. */
++static int
++sweet_log_ts(char *out)
++{
++	uint64_t secs = 0;
++
++	if (sweet_log_clock_ready) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		secs = ns / NSEC_PER_SEC;
++	}
++	char tmp[24];
++	int tn = 0, n = 0;
++	out[n++] = '[';
++	out[n++] = 't';
++	out[n++] = '=';
++	if (secs == 0) {
++		tmp[tn++] = '0';
++	}
++	while (secs > 0) {
++		tmp[tn++] = (char)('0' + (secs % 10));
++		secs /= 10;
++	}
++	while (tn > 0) {
++		out[n++] = tmp[--tn];
++	}
++	out[n++] = ' ';
++	out[n++] = 's';
++	out[n++] = ']';
++	out[n++] = ' ';
++	return n;
++}
++
++static bool
++sweet_log_has(const char *c, int size, const char *needle)
++{
++	int nl = (int)strlen(needle);
++	if (nl <= 0 || size < nl) {
++		return false;
++	}
++	for (int i = 0; i + nl <= size; i++) {
++		int k = 0;
++		while (k < nl && c[i + k] == needle[k]) {
++			k++;
++		}
++		if (k == nl) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void
+ sweet_log_append(const char *c, int size)
+ {
+ 	if (size <= 0) {
+ 		return;
+ 	}
+-	uint64_t at = os_atomic_add_orig(&sweet_log_total, (uint64_t)size, relaxed);
++	uint32_t sf = sweet_stage_flags_get();
++	if (!(sf & (1u << 3)) && sweet_log_has(c, size, "Early boot complete")) {
++		sweet_stage_note(1u << 3);
++	}
++	if (!(sf & (1u << 6)) &&
++	    (sweet_log_has(c, size, "SpringBoard") || sweet_log_has(c, size, "WindowServer"))) {
++		sweet_stage_note(1u << 6);
++	}
++	int start = 0;
+ 	for (int i = 0; i < size; i++) {
+-		sweet_log_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
++		if (sweet_log_bol) {
++			if (c[i] == '\n' || c[i] == '\r') {
++				sweet_log_raw(c + i, 1);
++				start = i + 1;
++				continue;
++			}
++			sweet_log_raw(c + start, (uint64_t)(i - start));
++			char pfx[32];
++			int pn = sweet_log_ts(pfx);
++			sweet_log_raw(pfx, (uint64_t)pn);
++			sweet_log_bol = false;
++			start = i;
++		}
++		if (c[i] == '\n') {
++			sweet_log_raw(c + start, (uint64_t)(i - start + 1));
++			start = i + 1;
++			sweet_log_bol = true;
++		}
++	}
++	if (start < size) {
++		sweet_log_raw(c + start, (uint64_t)(size - start));
+ 	}
+ }
+ 
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -175,6 +175,59 @@
+ static int cf_amp_pri = 31;             /* BASEPRI_DEFAULT */
+ static uint64_t cf_amp_big;
+ static bool cf_amp_on;
++/* 0273 diagnostics: boot stage flags and a 30 s heartbeat for screen/UDP logs. */
++static volatile uint32_t cf_stage_flags;
++static volatile uint64_t cf_stage_abs;
++static unsigned cf_hb_secs = 30;
++
++static const char *
++cf_stage_name(uint32_t f)
++{
++	if (f & (1u << 6)) return "springboard";
++	if (f & (1u << 5)) return "hid";
++	if (f & (1u << 4)) return "gui";
++	if (f & (1u << 3)) return "launchd";
++	if (f & (1u << 2)) return "sched";
++	if (f & (1u << 1)) return "root";
++	if (f & (1u << 0)) return "console";
++	return "early";
++}
++
++static void
++cf_stage_set(unsigned bit, bool verbose)
++{
++	uint32_t old = cf_stage_flags;
++	if (old & bit) {
++		return;
++	}
++	cf_stage_flags = old | bit;
++	cf_stage_abs = mach_absolute_time();
++	if (verbose) {
++		printf("SWEET STAGE: %s (flags 0x%x)\n", cf_stage_name(old | bit), old | bit);
++	}
++}
++
++void sweet_stage_mark(unsigned bit);
++void sweet_stage_note(unsigned bit);
++uint32_t sweet_stage_flags_get(void);
++
++void
++sweet_stage_mark(unsigned bit)
++{
++	cf_stage_set(bit, true);
++}
++
++void
++sweet_stage_note(unsigned bit)
++{
++	cf_stage_set(bit, false);
++}
++
++uint32_t
++sweet_stage_flags_get(void)
++{
++	return cf_stage_flags;
++}
+ /* Touch boost (patch 0217). The hook runs on the touch thread; the governor thread reads these words. */
+ static uint64_t cf_in_hold_abs;         /* hold after the last touch event; 0 = touch boost off (sweetinputboost=0) */
+ static uint64_t cf_in_gap_abs;          /* the hook does nothing within this long of its last accepted event */
+@@ -212,6 +265,36 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static void
++cf_heartbeat(uint64_t now)
++{
++	uint64_t ns = 0, age_ns = 0;
++	absolutetime_to_nanoseconds(now, &ns);
++	if (cf_stage_abs && now >= cf_stage_abs) {
++		absolutetime_to_nanoseconds(now - cf_stage_abs, &age_ns);
++	}
++	unsigned mask = 0;
++	for (unsigned c = 0; c < 8; c++) {
++		if (sweet_cpu_signal_is_enabled(c)) {
++			mask |= 1u << c;
++		}
++	}
++	unsigned f0 = 0, l0 = 0, f1 = 0, l1 = 0;
++	if (cf_dom[0].state == CF_APPLIED) {
++		uint32_t s = cf_rd(&cf_dom[0], CPUFREQ_PERF_STATE);
++		f0 = cf_state_khz(&cf_dom[0], s) / 1000;
++		l0 = cf_dom[0].load;
++	}
++	if (cf_dom[1].state == CF_APPLIED) {
++		uint32_t s = cf_rd(&cf_dom[1], CPUFREQ_PERF_STATE);
++		f1 = cf_state_khz(&cf_dom[1], s) / 1000;
++		l1 = cf_dom[1].load;
++	}
++	printf("SWEET HB up=%llus on=0x%02x a55=%uM/%u%% a75=%uM/%u%% st=%s+%llus\n",
++	    (unsigned long long)(ns / NSEC_PER_SEC), mask, f0, l0, f1, l1,
++	    cf_stage_name(cf_stage_flags), (unsigned long long)(age_ns / NSEC_PER_SEC));
++}
++
+ /* One MMIO store + barrier: cheap, lock-free. */
+ static void
+ cf_request(struct cf_domain *d, uint32_t idx)
+@@ -571,6 +654,7 @@
+ 	if (cf_amp) {
+ 		cf_amp_setup();
+ 	}
++	cf_stage_set(1u << 2, true);
+ 	if (cf_mode == MODE_OFF) {
+ 		goto out;
+ 	}
+@@ -585,7 +669,10 @@
+ 
+ 	/* Accounting loop (also in fixed mode, slower): time-in-state, load, governor. */
+ 	unsigned period = cf_mode == MODE_GOV ? GOV_PERIOD_MS : FIXED_PERIOD_MS;
+-	uint64_t last = mach_absolute_time(), last_log = last;
++	uint64_t last = mach_absolute_time(), last_log = last, last_hb = last;
++	if (cf_hb_secs) {
++		cf_heartbeat(last);
++	}
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		(void)cf_cluster_load(&cf_dom[i], 1);   /* prime prev_idle */
+ 	}
+@@ -616,8 +703,27 @@
+ 				}
+ 			}
+ 		}
++		uint64_t since_hb_ns;
++		absolutetime_to_nanoseconds(now - last_hb, &since_hb_ns);
++		if (cf_hb_secs && since_hb_ns >= (uint64_t)cf_hb_secs * NSEC_PER_SEC) {
++			last_hb = now;
++			cf_heartbeat(now);
++		}
+ 	}
+ out:
++	if (cf_hb_secs) {
++		uint64_t hb_last = mach_absolute_time();
++		for (;;) {
++			cf_sleep_ms(1000);
++			uint64_t now = mach_absolute_time();
++			uint64_t ns;
++			absolutetime_to_nanoseconds(now - hb_last, &ns);
++			if (ns >= (uint64_t)cf_hb_secs * NSEC_PER_SEC) {
++				hb_last = now;
++				cf_heartbeat(now);
++			}
++		}
++	}
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+@@ -693,6 +799,9 @@
+ 	int v = 10;
+ 	(void)PE_parse_boot_argn("sweetcpufreq_log", &v, sizeof(v));
+ 	cf_log_secs = v < 0 ? 0 : (unsigned)v;
++	int hb = 30;
++	(void)PE_parse_boot_argn("sweetheartbeat", &hb, sizeof(hb));
++	cf_hb_secs = hb < 0 ? 0 : (unsigned)hb;
+ 	(void)PE_parse_boot_argn("sweetcpufreq_force", &cf_force, sizeof(cf_force));
+ 	(void)PE_parse_boot_argn("sweetcpufreq_little_boost", &cf_boost, sizeof(cf_boost));
+ 	cf_boost_pct = cf_percent_arg("sweetcpufreq_little_boost_max", 100);
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -41,6 +41,7 @@
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_bootlog_stop(void);     /* osfmk/console/video_console.c: the -v boot log stops at the first frame */
++extern "C" void sweet_stage_mark(unsigned int bit);     /* bsd/dev/sweet_cpufreq.c: 0273 milestone+heartbeat */
+ extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
+@@ -3245,6 +3246,7 @@
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
++	sweet_stage_mark(1u << 4);      /* GUI first frame / display on */
+ 	fCurSwapID = get32(rec, 0x50);
+ 	quietConsole();
+ 
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -54,6 +54,7 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" void sweet_stage_mark(unsigned int bit);
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -153,6 +154,9 @@
+ 	}
+ 	OSSafeReleaseNULL(data);
+ 	IOLog("SWEET HID: %s open by %s -> %d\n", getName(), client ? client->getName() : "?", ok);
++	if (ok) {
++		sweet_stage_mark(1u << 5);      /* HID service opened by backboardd/IOHIDEventServiceUserClient */
++	}
+ 	return ok;
+ }
+ 

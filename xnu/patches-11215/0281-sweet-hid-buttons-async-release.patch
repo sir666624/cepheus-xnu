@@ -1,0 +1,184 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1513,11 +1513,14 @@
+ 	void key(UInt32 usage, bool down);
+ private:
+ 	static void testFired(OSObject *owner, IOTimerEventSource *sender);
++	static void reportFired(OSObject *owner, IOTimerEventSource *sender);
+ 	IOTimerEventSource *fTest;
+ 	UInt32 fTestSecs;
+ 	UInt32 fTestCount;
+ 	UInt8 fButtons;
+ 	uint64_t fDownTime[4];
++	IOTimerEventSource *fReportTimer;
++	UInt8 fReported;
+ };
+ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDDevice);
+ 
+@@ -1603,9 +1606,18 @@
+ 	fTestSecs = 0;
+ 	fTestCount = 0;
+ 	fButtons = 0;
++	fReportTimer = NULL;
++	fReported = 0;
+ 	for (int i = 0; i < 4; i++) {
+ 		fDownTime[i] = 0;
+ 	}
++	IOWorkLoop *workLoop = getWorkLoop();
++	fReportTimer = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::reportFired);
++	if (!fReportTimer || !workLoop ||
++	    workLoop->addEventSource(fReportTimer) != kIOReturnSuccess) {
++		IOLog("SWEET HID: button report timer init failed\n");
++		return false;
++	}
+ 	/* 0280: NativeHidInput pattern: HIDDefaultBehavior before IOHIDDevice::start. */
+ 	setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+ 	setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
+@@ -1615,9 +1627,8 @@
+ 		return false;
+ 	}
+ 	if (PE_parse_boot_argn("sweethidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
+-		IOWorkLoop *workLoop = getWorkLoop();
+ 		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
+-		if (fTest && workLoop && workLoop->addEventSource(fTest) == kIOReturnSuccess) {
++		if (fTest && workLoop->addEventSource(fTest) == kIOReturnSuccess) {
+ 			fTest->setTimeoutMS(fTestSecs * 1000);
+ 		}
+ 	}
+@@ -1640,51 +1651,105 @@
+ 		IOLog("SWEET HID: key 0x%x %s unsupported\n", (unsigned)usage, down ? "down" : "up");
+ 		return;
+ 	}
++	/*
++	 * 0281: never sleep or dispatch in the key-scanning thread. A down
++	 * starts an 80 ms forced-release pulse on the workloop timer; the
++	 * hardware release edge is intentionally ignored because the timer
++	 * always sends bits=0x0 and resets the bitmask/state at 80 ms.
++	 */
++	if (!down) {
++		return;
++	}
+ 	UInt8 bit = (UInt8)(1u << idx);
+-	UInt8 bits;
++	uint64_t now = mach_absolute_time();
++	IOLockLock(fLock);
++	fButtons = (UInt8)(fButtons | bit);
++	fDownTime[idx] = now;
++	IOLockUnlock(fLock);
++	if (fReportTimer) {
++		fReportTimer->setTimeoutMS(1);
++	}
++}
++
++void
++SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDButtons *self = (SweetHIDButtons *)owner;
++	static const UInt32 usages[4] = {
++		kHIDUsage_Csmr_Menu, kHIDUsage_Csmr_Power,
++		kHIDUsage_Csmr_VolumeIncrement, kHIDUsage_Csmr_VolumeDecrement,
++	};
++	uint64_t now = mach_absolute_time();
++	UInt8 previous;
++	UInt8 desired = 0;
++	UInt8 changed;
++	UInt32 waitMs = 0;
+ 
+-	if (down) {
+-		if (!(fButtons & bit)) {
+-			fDownTime[idx] = mach_absolute_time();
++	if (!self || !self->fLock) {
++		return;
++	}
++	IOLockLock(self->fLock);
++	previous = self->fReported;
++	for (int i = 0; i < 4; i++) {
++		UInt8 bit = (UInt8)(1u << i);
++		if (!(self->fButtons & bit)) {
++			continue;
+ 		}
+-		bits = (UInt8)(fButtons | bit);
+-	} else {
+-		/* 0279: quick taps are ignored by iOS; hold the down report >= 80 ms. */
+-		uint64_t now = mach_absolute_time();
+-		if (!fDownTime[idx]) {
+-			fDownTime[idx] = now;
++		uint64_t start = self->fDownTime[i];
++		uint64_t elapsed_ns = 0;
++		if (start && now >= start) {
++			absolutetime_to_nanoseconds(now - start, &elapsed_ns);
++		} else {
++			elapsed_ns = 80000000ULL;
+ 		}
+-		uint64_t held_ns = 0;
+-		absolutetime_to_nanoseconds(now - fDownTime[idx], &held_ns);
+-		uint64_t held_ms = held_ns / 1000000ULL;
+-		if (held_ms < 80) {
+-			IOSleep((unsigned)(80 - held_ms));
+-			now = mach_absolute_time();
+-			absolutetime_to_nanoseconds(now - fDownTime[idx], &held_ns);
+-			held_ms = held_ns / 1000000ULL;
++		if (elapsed_ns < 80000000ULL) {
++			desired |= bit;
++			uint64_t remain_ns = 80000000ULL - elapsed_ns;
++			UInt32 remain_ms = (UInt32)((remain_ns + 999999ULL) / 1000000ULL);
++			if (remain_ms < 1) {
++				remain_ms = 1;
++			}
++			if (waitMs == 0 || remain_ms < waitMs) {
++				waitMs = remain_ms;
++			}
++		} else {
++			self->fButtons = (UInt8)(self->fButtons & ~bit);
++			self->fDownTime[i] = 0;
++			uint64_t held_ms = elapsed_ns / 1000000ULL;
++			IOLog("SWEET HID: key 0x%x up after %llu ms (min 80)\n",
++			    (unsigned)usages[i], (unsigned long long)held_ms);
+ 		}
+-		IOLog("SWEET HID: key 0x%x up after %llu ms (min 80)\n", (unsigned)usage,
+-		    (unsigned long long)held_ms);
+-		fDownTime[idx] = 0;
+-		bits = (UInt8)(fButtons & ~bit);
+ 	}
+-	if (bits == fButtons) {
++	changed = (UInt8)(previous ^ desired);
++	for (int i = 0; i < 4 && changed; i++) {
++		UInt8 bit = (UInt8)(1u << i);
++		if ((changed & bit) && (desired & bit)) {
++			IOLog("SWEET HID: key 0x%x down bits=0x%x -> handleReport\n",
++			    (unsigned)usages[i], (unsigned)desired);
++		}
++	}
++	if (changed) {
++		self->fReported = desired;
++	}
++	IOLockUnlock(self->fLock);
++
++	if (waitMs && sender) {
++		sender->setTimeoutMS(waitMs);
++	}
++	if (!changed || !self->fReadyForInputReports) {
+ 		return;
+ 	}
+-	fButtons = bits;
+-	UInt8 report[2] = { 2, bits };
+-	IOLog("SWEET HID: key 0x%x %s bits=0x%x -> handleReport\n", (unsigned)usage,
+-	    down ? "down" : "up", (unsigned)bits);
++	UInt8 report[2] = { 2, desired };
+ 	IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report,
+ 	    sizeof(report), kIODirectionOut);
+ 	if (!buffer) {
+-		IOLog("SWEET HID: handleReport id=2 alloc failed (key 0x%x)\n", (unsigned)usage);
++		IOLog("SWEET HID: handleReport id=2 alloc failed bits=0x%x\n", (unsigned)desired);
+ 		return;
+ 	}
+-	IOReturn kr = handleReport(buffer, kIOHIDReportTypeInput, 0);
++	IOReturn kr = self->handleReport(buffer, kIOHIDReportTypeInput, 0);
+ 	if (kr != kIOReturnSuccess) {
+-		IOLog("SWEET HID: handleReport id=2 failed (key 0x%x) kr=0x%x\n",
+-		    (unsigned)usage, (unsigned)kr);
++		IOLog("SWEET HID: handleReport id=2 failed bits=0x%x kr=0x%x\n",
++		    (unsigned)desired, (unsigned)kr);
+ 	}
+ 	buffer->release();
+ }
