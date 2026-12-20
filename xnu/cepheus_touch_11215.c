@@ -161,8 +161,9 @@ struct touch_bb_event {
 static struct touch_bb_event touch_bb_events[1024];
 static unsigned touch_bb_event_count;
 static bool touch_bb_spin, touch_bb_tracing;
-/* Bounded raw FIFO event dump (boot-arg sweettouchraw=N lines). */
+/* Bounded raw FIFO event dump (boot-arg sweettouchraw=N non-READY lines). */
 static unsigned touch_raw_budget, touch_raw_logged;
+static bool touch_raw_ready_noted;
 
 static uint32_t
 touch_rd(vm_offset_t base, uint32_t off)
@@ -652,7 +653,14 @@ touch_fts(void)
 			return err;
 		}
 	}
-	bool raw_nonidle = remaining != 0 || buf[0] != 0;
+	bool raw_nonidle = false;
+	for (unsigned i = 0; i <= remaining; ++i) {
+		uint8_t t = buf[i * FTS_FIFO_EVENT_SIZE];
+		if (t != 0 && t != 0x03) {
+			raw_nonidle = true;
+			break;
+		}
+	}
 	for (unsigned i = 0; i <= remaining; ++i) {
 		const uint8_t *e = buf + i * FTS_FIFO_EVENT_SIZE;
 		if (e[0] == 0) {
@@ -665,6 +673,18 @@ touch_fts(void)
 			break;
 		}
 		int perr = cepheus_fts_event(&frame, e);
+		/* 0x03 READY/idle status floods the FIFO at ~76 Hz while idle;
+		 * keep parsing it (clears stale contacts) but never log it.
+		 */
+		if (e[0] == 0x03) {
+			if (!touch_raw_ready_noted && touch_raw_budget) {
+				touch_raw_ready_noted = true;
+				printf("SWEET TOUCH RAW: filtering READY events budget=%u\n",
+				    touch_raw_budget);
+			}
+			if (perr) { return EIO; }
+			continue;
+		}
 		if (touch_raw_logged < touch_raw_budget) {
 			touch_raw_logged++;
 			unsigned rx = ((unsigned)(e[3] & 0x0fu) << 8) | e[2];
