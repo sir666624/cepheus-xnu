@@ -1,0 +1,13 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ea5a65a..99147be 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,7 +108,7 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+-bsd/dev/sweet_touch.c			standard
++bsd/dev/cepheus_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_reboot.c			standard

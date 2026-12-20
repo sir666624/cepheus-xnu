@@ -79,6 +79,10 @@ jobs:
             [ -e "$f" ] || continue
             cp "$f" "dxb/patches/15.0/sweet-$(basename "$f")"
           done
+          # cepheus ST-FTS touch / SoC sources staged into bsd/dev by 0284/0286 stage scripts.
+          cp xnu/cepheus_touch_11215.c xnu/cepheus_fts_events.h xnu/cepheus_clock_status.h \
+             xnu/cepheus_gpi_layout.h xnu/cepheus_i2c_bitbang.h \
+             xnu/cepheus_soc.c xnu/cepheus_soc.h xnu/cepheus_cpu_policy.h dxb/patches/15.0/
           PDIR=dxb/patches/15.0
           # libfirehose_kernel is built arm64e-only; the SWEET kernel is plain arm64
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
@@ -189,6 +193,43 @@ jobs:
           grep -aE "error:|our patch does not apply|Staged|Applying patch|Skipping patch" build.log | grep -v "warning" | head -300
           tail -40 build.log
           exit $rc
+
+      - name: Verify cepheus touch driver
+        run: |
+          set -euo pipefail
+          for p in 0284-cepheus-touch.patch 0285-cepheus-touch-power.patch 0286-cepheus-soc.patch; do
+            grep -F 'Applying patch:' dxb/build.log | grep -F "$p"
+          done
+          if grep 'Skipping patch' dxb/build.log | grep -E '(0284-|0285-|0286-)'; then
+            echo 'cephes touch patch skipped' >&2; exit 1
+          fi
+          grep -E '^bsd/dev/cepheus_touch.c[[:space:]]+standard$' dxb/xnu/bsd/conf/files
+          grep -E '^bsd/dev/cepheus_soc.c[[:space:]]+standard$' dxb/xnu/bsd/conf/files
+          ! grep -E '^bsd/dev/sweet_touch.c[[:space:]]+standard$' dxb/xnu/bsd/conf/files
+          cmp xnu/cepheus_touch_11215.c dxb/xnu/bsd/dev/cepheus_touch.c
+          cmp xnu/cepheus_fts_events.h dxb/xnu/bsd/dev/cepheus_fts_events.h
+          cmp xnu/cepheus_clock_status.h dxb/xnu/bsd/dev/cepheus_clock_status.h
+          cmp xnu/cepheus_gpi_layout.h dxb/xnu/bsd/dev/cepheus_gpi_layout.h
+          cmp xnu/cepheus_i2c_bitbang.h dxb/xnu/bsd/dev/cepheus_i2c_bitbang.h
+          cmp xnu/cepheus_soc.c dxb/xnu/bsd/dev/cepheus_soc.c
+          K=$(find dxb/fakeroot/System/Library/Kernels -maxdepth 1 -type f -name 'kernel.*' | head -1)
+          test -n "$K"
+          python3 - "$K" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], 'rb').read()
+          assert len(d) > 2_000_000 and d[:4] == b'\xcf\xfa\xed\xfe', 'not a kernel Mach-O'
+          assert struct.unpack_from('<I', d, 4)[0] == 0x0100000c, 'not arm64'
+          for m in (b'SWEET TOUCH (cepheus): mapping GCC/TLMM/SE17',
+                    b'SWEET TOUCH (cepheus): selected ST-FTS',
+                    b'SWEET TOUCH (cepheus): active scan err=',
+                    b'SWEET TOUCH (cepheus): probe 0x%02x err=%d chip-id=%02x:%02x',
+                    b'CEPHEUS POWER: ldoc1 XOB enable only',
+                    b'CEPHEUS POWER: ldoc1 enable request result=%d'):
+              assert m in d, m
+          for m in (b'SWEET TOUCH: mapping GCC/TLMM/SE7', b'GT9896 Yellowstone'):
+              assert m not in d, m
+          print('cepheus ST-FTS touch driver compiled; reference touch driver absent')
+          PY
 
       - name: Error summary
         if: always()

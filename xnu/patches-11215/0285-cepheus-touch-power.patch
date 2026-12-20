@@ -1,0 +1,92 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -13,6 +13,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++int cepheus_touch_power_enable(void);
+ int sweet_rpmh_vreg_set(const char *res, unsigned mv, bool enable);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+@@ -235,7 +236,7 @@
+ 
+ /* enable=false: a single ENABLE=0 command (voltage and mode stay as they were). */
+ static int
+-rh_send(uint32_t address, unsigned mv, bool enable)
++rh_send(uint32_t address, unsigned mv, bool enable, bool xob)
+ {
+ 	int chosen = -1;
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+@@ -282,16 +283,22 @@
+ 	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+ 	rh_poisoned = true;
+-	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
+-	const uint32_t offsets[3] = {0, 8, 4};
+-	const uint32_t values[3] = {mv, 7, 1};
+-	const unsigned ncmd = enable ? 3 : 1;
++	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last.
++	 * XOB (cepheus ldoc1) only accepts a single enable=1 at base+4.
++	 */
++	const uint32_t offsets[3] = {xob ? 4u : 0u, 8, 4};
++	const uint32_t values[3] = {xob ? 1u : mv, 7, 1};
++	const unsigned ncmd = (enable && !xob) ? 3u : 1u;
+ 	const uint32_t cmdmask = (1u << ncmd) - 1u;
+-	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=%d irq-enable=%#x\n", t, mv, enable, irq_en);
++	if (xob) {
++		printf("CEPHEUS POWER: ldoc1 XOB enable only address=%#x data=1\n", address + 4);
++	} else {
++		printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=%d irq-enable=%#x\n", t, mv, enable, irq_en);
++	}
+ 	for (unsigned c = 0; c < ncmd; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+-		uint32_t off = enable ? offsets[c] : 4u;
+-		uint32_t val = enable ? values[c] : 0u;
++		uint32_t off = xob ? 4u : (enable ? offsets[c] : 4u);
++		uint32_t val = xob ? 1u : (enable ? values[c] : 0u);
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+ 		    !rh_sync(cmd + RH_ADDR, address + off) ||
+ 		    !rh_sync(cmd + RH_DATA, val)) {
+@@ -403,7 +410,7 @@
+ 		error = rh_lookup(res, &address);
+ 	}
+ 	if (!error) {
+-		error = rh_send(address, mv, enable);
++		error = rh_send(address, mv, enable, false);
+ 	}
+ out:
+ 	if (error) {
+@@ -435,7 +442,7 @@
+ 		error = rh_lookup(res, &address);
+ 	}
+ 	if (!error) {
+-		error = rh_send(address, mv, true);
++		error = rh_send(address, mv, true, false);
+ 	}
+ out:
+ 	if (error) {
+@@ -444,4 +451,24 @@
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
++
++/* Mi 9 fixed 1.8V L1C is an XOB resource, not programmable VRM voltage.
++ * Only ACTIVE enable=1 is sent. No direct SPMI, sleep or wake writes.
++ * Successful submission is not proof that the physical rail reached 1.8V.
++ */
++int
++cepheus_touch_power_enable(void)
++{
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) { return EBUSY; }
++	int error = EIO;
++	uint32_t address = 0;
++	if (!rh_poisoned) {
++		error = rh_map();
++		if (!error) { error = rh_lookup("ldoc1", &address); }
++		if (!error) { error = rh_send(address, 0, true, true); }
++	}
++	printf("CEPHEUS POWER: ldoc1 enable request result=%d\n", error);
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
