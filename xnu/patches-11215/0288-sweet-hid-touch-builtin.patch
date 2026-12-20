@@ -1,0 +1,65 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1839,12 +1839,20 @@
+ 	}
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
++	/* 0288: backboardd BKHIDDirectTouchEventProcessor only routes a digitizer
++	 * service to the direct-touch path when (displayUUID != nil) != isBuiltIn.
++	 * Our service has no DisplayUUID, so it must advertise Built-In; without it
++	 * backboardd consumes the events and logs "ignoring digitizer event ...
++	 * from unsupported service". */
++	setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+ 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+ 	gSweetTouch = this;
+ 	registerService();
+-	IOLog("SWEET HID: touch registered panel=%dx%d logical=%dx%d off=%d,%d scale=%d pad=%d,%d\n",
+-	    fPanelW, fPanelH, fLogicalW, fLogicalH, fOffX, fOffY, fScale, fPadX, fPadY);
++	IOLog("SWEET HID: touch registered panel=%dx%d logical=%dx%d off=%d,%d scale=%d pad=%d,%d builtin=%d di=%d\n",
++	    fPanelW, fPanelH, fLogicalW, fLogicalH, fOffX, fOffY, fScale, fPadX, fPadY,
++	    getProperty(kIOHIDBuiltInKey) == (OSObject *)kOSBooleanTrue ? 1 : 0,
++	    getProperty("DisplayIntegrated") == (OSObject *)kOSBooleanTrue ? 1 : 0);
+ 	return true;
+ }
+ 
+@@ -1900,6 +1908,7 @@
+ 		return;
+ 	}
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
++	collection->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, TRUE);
+ 
+ 	UInt32 cmask = 0;
+ 	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
+@@ -1930,6 +1939,7 @@
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerTouch, d);
+ 		child->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, mask);
++		child->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated, TRUE);
+ 		collection->appendChild(child);
+ 		child->release();
+ 		cmask |= mask;
+@@ -1948,6 +1958,7 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
+ 	UInt32 kids = collection->getChildren() ? collection->getChildren()->getCount() : 0;
+ 	IOByteCount evLen = collection->getLength();
++	UInt32 diField = (UInt32)collection->getIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated);
+ 	IOLockUnlock(fLock);
+ 
+ 	/* Per-touch lines flood the screen console: boot-arg sweethidlog=1 */
+@@ -1967,12 +1978,12 @@
+ 		    edge ? " edge" : "");
+ 	}
+ 	if (touch_log && (was != down || seqCount <= 120 || (seqCount % 25) == 0)) {
+-		IOLog("SWEET HID: touchdiag seq=%llu down=%llu up=%llu move=%llu f=%d d=%d was=%d moved=%d raw=%d,%d fixed=%d,%d edge=%d cmask=0x%x kids=%u any=%d len=%u\n",
++		IOLog("SWEET HID: touchdiag seq=%llu down=%llu up=%llu move=%llu f=%d d=%d was=%d moved=%d raw=%d,%d fixed=%d,%d edge=%d cmask=0x%x kids=%u any=%d len=%u di=%u\n",
+ 		    (unsigned long long)seqCount, (unsigned long long)downCount,
+ 		    (unsigned long long)upCount, (unsigned long long)moveCount,
+ 		    finger, down ? 1 : 0, was ? 1 : 0, moved ? 1 : 0, x, y,
+ 		    (int)nx, (int)ny, edge ? 1 : 0, (unsigned)cmask,
+-		    (unsigned)kids, any ? 1 : 0, (unsigned)evLen);
++		    (unsigned)kids, any ? 1 : 0, (unsigned)evLen, (unsigned)diField);
+ 	}
+ 	dispatchEvent(collection);
+ 	collection->release();
