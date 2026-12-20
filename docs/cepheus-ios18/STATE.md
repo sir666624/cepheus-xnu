@@ -78,3 +78,11 @@
 - 0280 还出现：t=644 音量加只有 down/bits=0x4/phase=0，到 t=653 心跳未见 down=0/up/bits=0x0 释放行，后续按键无反应（释放行缺失/状态机可能卡住）。
 - 下一步唯一变量候选：先验证 diag0281 每次按键都有 down 与约 80ms 后 `bits=0x0` release、后续 `SWEET KEYS` 持续；若 UI 仍无反应，再单独改 down phase=1 / up phase=4，不改 Usage Pair/Descriptor/backboardd/触摸。
 - 失败回退：`scripts/rollback_golden.sh`（只 `fastboot boot` fast-golden，不刷写 userdata）。
+
+## 2026-12-20 成功固化、Git 上传与清理
+- **10:45 用户确认电源键正常**（熄屏/亮屏切换可用）→ 主屏 + 电源键轻量验证通过；当前设备运行 `fast0283` + 干净 golden userdata。
+- **Git 上传**：本地 `repos/UniXNU-cepheus1` 全量提交 `65fd2840b70c72704186aa7a08067a6d4eb0fd4f`（275 files，含 0001–0283 patches、SweetHID/SweetFramebuffer/video_console 源码、board/ADT/userdata 脚本、workflows、STATE/HANDOFF 等文档）；推送到 `https://github.com/sir666624/cepheus-xnu` 分支 `cepheus-ios18`（原 `main` CI 补丁分支保持不变；didazhiqian/UniXNU-cepheus1 无 push 权限）。
+- **文件备份**：`D:\mi9-backups\cepheus-ios18-20261220\`（约 31.45 GB；`images` 含全部 final 镜像与 golden，`work` 中间产物/内核/脚本，`repo-out` 旧构建输出，`firmware` 原 IPSW，`docs` 文档，`evidence` 日志/照片/opencode 会话 DB 快照，`git` 完整 bundle）；golden 备份 SHA256 复核 `0750e9ca…` 一致；详见该目录 `README.md` 与 `SHA256SUMS.txt`。`work/scripts` 中 40 个历史脚本的硬编码 GitHub token 已脱敏为 `<REDACTED_GITHUB_TOKEN>`。
+- **工作路径清理（E:）**：删除旧测试 `out/cepheus/final/fastkey/userdata-root-ios18-swapfix.simg`（15 GB）；IPSW 移入备份；清理 `work` 的旧 backups/tools/venvs/临时目录/旧版本源码（保留 `src-0273/0283/0284`、`scripts`、`logs` 与文档）、`repos/UniXNU-cepheus1/out`（820 MB）、旧仓库克隆与 `tools` 安装包；删除根目录两个 0 字节异常文件。E: 可用空间 70.9 GB → 229.7 GB。
+- **WSL 清理**：删除 `/home/ubuntu/ios18-build` 中 p1key08/p1key12、fixed/swapfix/golden 大镜像（保留 `ios18-root-full-fixed.img`、`systemos-placeholder-4g.img` 与日志），清空 `/tmp`（16 GB）和 apt 缓存；保留 `ios18-staging`（16 GB）便于重建；WSL 内占用 193 GB → 41 GB。关闭 WSL 后 `diskpart compact vdisk` 压缩 `E:\WSL\Ubuntu2404\ext4.vhdx`：184.05 GB → 50.67 GB（释放 133.38 GB）。
+- 约束不变：golden `out/cepheus/final/fastkey/userdata-root-ios18-golden.simg` 仍为 SHA256 `0750e9ca5171504373ce0b39516a9c288d7a801ec86d35a8eb558d58f83423a6`；不要覆盖；避免系统写入活跃时长按强杀。

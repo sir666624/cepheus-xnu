@@ -11,6 +11,7 @@
 - 2026-12-20 10:19:28 重启 `0284probe`（SHA `8712f3cf…db9c`）；t≈317s 照片：无 HFSINC/CRASH；SpringBoard 线程采样活跃（t=279）；心跳 t=279 `a75=2419M/100%`、t=309 `a55=768M/31% a75=710M/77% st=springboard+71s`，非单核，SpringBoard 已启动。
 - 10:30 照片（t≈609s）：无 HFSINC/CRASH；顶部 iOS 状态栏（4:03/100）出现 → GUI 已 present；SpringBoard 线程 t39–t55 活跃（t=519）；心跳 t=519–609 两簇 56–100%，`st=springboard+281..371s`。verbose 盖住主屏，下一步切静默 `fast0283` 验证桌面。
 - 2026-12-20 10:37:05.871 启动静默版 `fast0283`（boot SHA `f3d1fc08…`，`BOOT_EXIT=0`，电池 4403mV）；**10:43 用户确认已进桌面（约 6.6 分钟 / ≈400s）— 通过主屏门限，HFSX 损坏修复成功**。推荐组合：`fast0283` + 干净 golden userdata。
+- 2026-12-20 10:45 用户确认电源键正常；代码/文档已推送 `sir666624/cepheus-xnu` 分支 `cepheus-ios18`（commit `65fd2840`）；备份 `D:\mi9-backups\cepheus-ios18-20261220\`；E: 与 WSL 已清理（`ext4.vhdx` 50.67 GB）。
 
 ## 2026-12-20 fast-golden 0273amp1 基线复验
 - 状态：**未通过主屏门限**（08:46:33 启动，08:55 确认仅黑屏+底部白色 Home Indicator；boot/kernel SHA 与 12-17 成功基线一致）

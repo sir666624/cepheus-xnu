@@ -29,6 +29,7 @@
 - 10:30 探针照片（t≈609s）：仍无 HFSINC/CRASH；顶部出现 iOS 状态栏（4:03/电量100）→ GUI 已 present；`SMP SpringBoard` t39–t55 活跃（t=519，线程 pc 变化、新线程出现）；心跳 t=519–609 两簇 56–100% 忙，`st=springboard+281..371s`。verbose 覆盖主屏，下一步切静默 `fast0283` 验证实际桌面。
 - 2026-12-20 10:37:05.871 已 `fastboot boot out/cepheus/final/fast0283/boot-cepheus-fast0283.img`（boot SHA `f3d1fc08…040f`，电池 4403mV，`BOOT_EXIT=0`，日志 `C:\Users\Administrator\AppData\Local\Temp\opencode\fast0283-after-golden-fix-boot.log`）。
 - **2026-12-20 10:43 用户确认“已经入桌面”**：约 6.6 分钟（≈400s）进主屏，修复成功。根因=12-19 强杀导致非日志 HFSX 运行时损坏；重刷 golden（09:19–09:32）后 0284probe 无 HFSINC、A75 活跃、SpringBoard/GUI present，静默 fast0283 成功进桌面。当前可用组合：`fast0283` + 干净 golden userdata。
+- **2026-12-20 10:45 用户确认电源键正常**；代码/文档已推送 GitHub `sir666624/cepheus-xnu` 分支 `cepheus-ios18`（commit `65fd2840`）；备份在 `D:\mi9-backups\cepheus-ios18-20261220\`（含 README/SHA256SUMS/完整 bundle/证据）；E: 与 WSL 已清理（E: 可用 229.7 GB，`ext4.vhdx` 184.05→50.67 GB）。详见 `STATE.md` 末节。
 - 之前 fast-golden 0273amp1 基线复验结果：08:46:33 启动，08:55 仅黑屏+Home Indicator；boot/kernel SHA 与 12-17 成功基线完全一致，结合本次 HFSINC 证据，当时设备卷已处于损坏状态，不是 boot 问题。
 - 12-19 userdata 刷写 7 次：p1key08（00:25:43）、p1key12（09:33:55）、p1key08（11:30:00/12:41:50/13:16:30）、golden（16:17:37→16:30:29、17:53:24→18:06:06，均 305/305 OK、FLASH_EXIT=0）；18:06 后无刷写。
 - 电量：fastboot 报告 4390mV；iOS 显示 1%（假读数，一直插电）。
