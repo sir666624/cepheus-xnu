@@ -1,0 +1,306 @@
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..38f5e5d 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -11,6 +11,9 @@
+  * syscall stub in pc and its caller in lr/bt.
+  *
+  * First sample 90 s after start, then every 120 s, 40 samples at most.
++ * 0289: boot args sweetsampledelay / sweetsampleperiod / sweetsamplecount
++ * (seconds / seconds / samples) override those defaults; sweetsampleports=0
++ * skips the Mach port dump so dense samples stay readable.
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -25,6 +28,10 @@ extern int hz;
+ extern void sweet_sample_start(void);
+ 
+ static char sweet_sample_names[128];
++static int sweet_sample_delay = 90;
++static int sweet_sample_period = 120;
++static int sweet_sample_count = 40;
++int sweet_sample_ports = 1;
+ 
+ static bool
+ sweet_sample_wanted(const char *name)
+@@ -70,19 +77,30 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
+-	for (int i = 0; i < 40; i++) {
++	PE_parse_boot_argn("sweetsampledelay", &sweet_sample_delay, sizeof(sweet_sample_delay));
++	PE_parse_boot_argn("sweetsampleperiod", &sweet_sample_period, sizeof(sweet_sample_period));
++	PE_parse_boot_argn("sweetsamplecount", &sweet_sample_count, sizeof(sweet_sample_count));
++	PE_parse_boot_argn("sweetsampleports", &sweet_sample_ports, sizeof(sweet_sample_ports));
++	if (sweet_sample_delay < 0) {
++		sweet_sample_delay = 0;
++	}
++	if (sweet_sample_period < 1) {
++		sweet_sample_period = 1;
++	}
++	if (sweet_sample_count < 1) {
++		sweet_sample_count = 1;
++	}
++	if (sweet_sample_count > 200) {
++		sweet_sample_count = 200;
++	}
++	if (sweet_sample_delay > 0) {
++		(void)tsleep(&chan, PZERO, "sweetsmp", sweet_sample_delay * hz);
++	}
++	for (int i = 0; i < sweet_sample_count; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
+-	}
+-}
+-
+-void
+-sweet_sample_start(void)
+-{
+-	thread_t thread;
+-	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
+-		thread_deallocate(thread);
++		if (i + 1 < sweet_sample_count) {
++			(void)tsleep(&chan, PZERO, "sweetsmp", sweet_sample_period * hz);
++		}
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4d3171d..e2afcd5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1278,6 +1278,13 @@ get32(const uint8_t *p, uint32_t off)
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
++/* 0289: synthetic touch tests stop once the first frame has been submitted. */
++extern "C" uint64_t
++sweet_fb_swap_total(void)
++{
++	return __atomic_load_n(&sweet_fb_swap_count, __ATOMIC_RELAXED);
++}
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+index c5b7fb7..9fa4fc7 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+@@ -215,7 +215,7 @@ Boolean IOHIDEventServiceQueue::enqueueEvent( IOHIDEvent * event )
+     }
+ 
+     UInt64 n = _diagEnqCount;
+-    if (n <= 12 || (n % 100) == 0 || !result || _diagFailCount <= 5) {
++    if (n <= 12 || (n % 100) == 0 || _diagFailCount <= 5) {
+         UInt32 h2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE);
+         UInt32 t2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED);
+         IOLog("SWEET HIDQ: enq n=%llu owner=%p type=%u evsz=%u datasz=%u head=%u tail=%u newTail=%u ok=%d full=%d opts=0x%x evopts=0x%x h2=%u t2=%u notify=%llu\n",
+@@ -241,7 +241,7 @@ Boolean IOHIDEventServiceQueue::enqueueEvent( IOHIDEvent * event )
+                 sendDataAvailableNotification();
+             }
+             else {
+-                HIDLogError("IOHIDEventServiceQueue::enqueueEvent - Queue is full! %p", _owner);
++                /* 0289: hidq_no_full_msg suppresses the full-queue error message. */
+             }
+         }
+     }
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+index 8b11b79..6f8e255 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -686,7 +686,7 @@ void IOHIDEventServiceUserClient::eventServiceCallback(
+     if (kr != kIOReturnSuccess) {
+         _diagCallbackFailCount++;
+     }
+-    if (n <= 8 || (n % 100) == 0 || kr != kIOReturnSuccess || _diagCallbackFailCount <= 5) {
++    if (n <= 8 || (n % 100) == 0 || _diagCallbackFailCount <= 5) {
+         IOLog("SWEET HIDUC: callback n=%llu owner=%s type=%u ev=%p gate=%p kr=0x%x events=%llu dropped=%u fail=%llu head=%u tail=%u\n",
+             (unsigned long long)n, _owner ? _owner->getName() : "?",
+             event ? (unsigned)event->getType() : 0, event, _commandGate, (unsigned)kr,
+@@ -714,7 +714,7 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
+             IOHID_DEBUG(kIOHIDDebugCode_HIDEventServiceEnqueueFail, event->getTimeStampOfType(kIOHIDEventTimestampTypeDefault), event->getOptions() & kIOHIDEventOptionContinuousTime, 0, 0);
+         }
+         UInt64 n = _eventCount;
+-        if (n <= 8 || (n % 100) == 0 || !result || _droppedEventCount <= 5) {
++        if (n <= 8 || (n % 100) == 0 || _droppedEventCount <= 5) {
+             IOLog("SWEET HIDUC: enqueueGated n=%llu owner=%s type=%u ok=%d dropped=%u qhead=%u qtail=%u notify=%llu\n",
+                 (unsigned long long)n, _owner ? _owner->getName() : "?",
+                 (unsigned)event->getType(), result ? 1 : 0, (unsigned)_droppedEventCount,
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index bc13c56..1a3ecbd 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1518,6 +1518,9 @@ IOHIDEventDriver::handleInterruptReport(AbsoluteTime timeStamp, IOMemoryDescript
+  * IOHIDInterface child match the IOHIDEventDriver, which parses the
+  * descriptor and turns report 2 into standard Consumer keyboard events.
+  */
++extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
++extern "C" uint64_t sweet_fb_swap_total(void);  /* 0289: SweetFramebuffer.cpp */
++
+ class SweetHIDButtons : public IOHIDDevice {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+ public:
+@@ -1531,6 +1534,10 @@ private:
+ 	IOTimerEventSource *fTest;
+ 	UInt32 fTestSecs;
+ 	UInt32 fTestCount;
++	UInt32 fTestMode;
++	UInt32 fSwipeStep;
++	UInt32 fTapIndex;
++	UInt32 fTapDown;
+ 	UInt8 fButtons;
+ 	uint64_t fDownTime[4];
+ 	IOTimerEventSource *fReportTimer;
+@@ -1619,6 +1626,10 @@ SweetHIDButtons::start(IOService *provider)
+ 	fTest = NULL;
+ 	fTestSecs = 0;
+ 	fTestCount = 0;
++	fTestMode = 0;
++	fSwipeStep = 0;
++	fTapIndex = 0;
++	fTapDown = 0;
+ 	fButtons = 0;
+ 	fReportTimer = NULL;
+ 	fReported = 0;
+@@ -1641,13 +1652,14 @@ SweetHIDButtons::start(IOService *provider)
+ 		return false;
+ 	}
+ 	if (PE_parse_boot_argn("sweethidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
++		PE_parse_boot_argn("sweethidmode", &fTestMode, sizeof(fTestMode));
+ 		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
+ 		if (fTest && workLoop->addEventSource(fTest) == kIOReturnSuccess) {
+ 			fTest->setTimeoutMS(fTestSecs * 1000);
+ 		}
+ 	}
+ 	gSweetButtons = this;
+-	IOLog("SWEET HID: buttons registered (test every %u s)\n", fTestSecs);
++	IOLog("SWEET HID: buttons registered (test every %u s mode %u)\n", fTestSecs, fTestMode);
+ 	return true;
+ }
+ 
+@@ -1779,6 +1791,51 @@ SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetHIDButtons *self = (SweetHIDButtons *)owner;
+ 
++	/*
++	 * 0289: synthetic touch tests without binary-patching this function.
++	 * sweethidmode=1: swipe up every sweethidtest seconds until the first
++	 * frame has been submitted (sweet_fb_swap_total() != 0), then stop, so
++	 * the screen is left unlocked with no synthetic input afterwards.
++	 * sweethidmode=2: same swipe phase, then tap a 4x7 home-screen grid
++	 * (raw panel pixels) once per sweethidtest seconds to test whether a
++	 * synthetic tap can still drive SpringBoard after the first frame.
++	 */
++	if (self->fTestMode == 1 || self->fTestMode == 2) {
++		bool presented = sweet_fb_swap_total() != 0;
++		if (presented) {
++			if (self->fTestMode == 1) {
++				return;
++			}
++			static const int xs[4] = { 119, 400, 681, 962 };
++			static const int ys[7] = { 297, 585, 873, 1161, 1449, 1737, 2157 };
++			const int npts = 28;
++			int idx = (int)(self->fTapIndex % npts);
++			int x = xs[idx & 3];
++			int y = ys[idx >> 2];
++			if (!self->fTapDown) {
++				self->fTapDown = 1;
++				sweet_hid_touch(0, 1, x, y);
++				sender->setTimeoutMS(80);
++			} else {
++				self->fTapDown = 0;
++				self->fTapIndex++;
++				sweet_hid_touch(0, 0, x, y);
++				sender->setTimeoutMS(self->fTestSecs * 1000);
++			}
++			return;
++		}
++		if (self->fSwipeStep < 11) {
++			sweet_hid_touch(0, 1, 540, 2300 - (int)self->fSwipeStep * 200);
++			self->fSwipeStep++;
++			sender->setTimeoutMS(20);
++		} else {
++			sweet_hid_touch(0, 0, 540, 300);
++			self->fSwipeStep = 0;
++			sender->setTimeoutMS(self->fTestSecs * 1000);
++		}
++		return;
++	}
++
+ 	/*
+ 	 * Home (Menu) press, then the release 100 ms later; Setup's "Hello"
+ 	 * screen waits for it. Even counts press, odd counts release.
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index b684951..eceb3b2 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1084,6 +1084,7 @@ sweet_crash_strings(const char *name)
+  * pointer backtrace of every thread of a task, from the saved user state.
+  */
+ void sweet_sample_task(const char *name, int pid, task_t task);
++extern int sweet_sample_ports;
+ 
+ void
+ sweet_sample_task(const char *name, int pid, task_t task)
+@@ -1103,31 +1104,47 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 	task_lock(task);
+ 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+ 		arm_saved_state_t *ss = find_user_regs(thread);
+-		char line[400];
+-		int n;
++		char line[240];
++		int n, ti;
+ 		uint64_t fp;
+ 
+ 		if (ss == NULL || !is_saved_state64(ss)) {
+ 			continue;
+ 		}
++		ti = tn++;
+ 		fp = get_saved_state_fp(ss);
+-		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
+-		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
+-		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+-			uint64_t frame[2];
+-			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+-				break;
++		/* 0289: keep each line under the 256-byte serial console limit. */
++		printf("SMP %s t%d tid 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx\n",
++		    name, ti, (unsigned long long)thread->thread_id,
++		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp);
++		for (int chunk = 0; chunk < 2; chunk++) {
++			int cnt = 0;
++			n = snprintf(line, sizeof(line), "SMP %s t%d bt%d", name, ti, chunk);
++			for (int i = 0; i < 8 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++				uint64_t frame[2];
++				if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++					break;
++				}
++				n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++				cnt++;
++				if (frame[0] <= fp) {
++					fp = 0;
++					break;
++				}
++				fp = frame[0];
+ 			}
+-			n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
+-			if (frame[0] <= fp) {
++			if (cnt == 0) {
+ 				break;
+ 			}
+-			fp = frame[0];
++			printf("%s\n", line);
+ 		}
+-		printf("%s\n", line);
+ 	}
+ 	task_unlock(task);
+ 
++	if (!sweet_sample_ports) {
++		return;
++	}
++
+ 	/*
+ 	 * Receive rights of the task, one line each (up to 40): "SMP name R 0xname msgs/seqno srights/mscount/sorights
+ 	 * knote/nsreq/kotype". seqno = messages ever received by the port (imq_seqno): 0 on a service port = no client
