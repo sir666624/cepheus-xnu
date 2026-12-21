@@ -1,0 +1,97 @@
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1106,38 +1106,72 @@
+ 		arm_saved_state_t *ss = find_user_regs(thread);
+ 		char line[240];
+ 		int n, ti;
+-		uint64_t fp;
++		uint64_t fp, p;
++		uint64_t inner[8], outer[32];
++		int total = 0, nin = 0;
+ 
+ 		if (ss == NULL || !is_saved_state64(ss)) {
+ 			continue;
+ 		}
+ 		ti = tn++;
+ 		fp = get_saved_state_fp(ss);
+-		/* 0289: keep each line under the 256-byte serial console limit. */
+-		printf("SMP %s t%d tid 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx\n",
+-		    name, ti, (unsigned long long)thread->thread_id,
+-		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp);
+-		for (int chunk = 0; chunk < 2; chunk++) {
+-			int cnt = 0;
+-			n = snprintf(line, sizeof(line), "SMP %s t%d bt%d", name, ti, chunk);
+-			for (int i = 0; i < 8 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+-				uint64_t frame[2];
+-				if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+-					break;
+-				}
+-				n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
+-				cnt++;
+-				if (frame[0] <= fp) {
+-					fp = 0;
+-					break;
+-				}
+-				fp = frame[0];
++		/*
++		 * 0290: walk the whole frame pointer chain once, keep the first 8
++		 * frames and the outermost 32 in a ring, so the callers above the
++		 * UIFocus recursion are printed too. Each line stays under the
++		 * 256-byte serial console limit.
++		 */
++		p = fp;
++		while (p != 0 && (p & 7) == 0 && total < 512) {
++			uint64_t frame[2];
++			if (vm_map_read_user(map, p, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			if (total < 8) {
++				inner[total] = frame[1];
++				nin++;
+ 			}
+-			if (cnt == 0) {
++			outer[total % 32] = frame[1];
++			total++;
++			if (frame[0] <= p) {
+ 				break;
+ 			}
++			p = frame[0];
++		}
++		printf("SMP %s t%d tid 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx nf %d\n",
++		    name, ti, (unsigned long long)thread->thread_id,
++		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp, total);
++		if (nin > 0) {
++			n = snprintf(line, sizeof(line), "SMP %s t%d bt0", name, ti);
++			for (int i = 0; i < nin && n < (int)sizeof(line) - 20; i++) {
++				n += snprintf(line + n, sizeof(line) - n, " 0x%llx", inner[i]);
++			}
+ 			printf("%s\n", line);
+ 		}
++		if (total > nin) {
++			int first = total > 32 ? total - 32 : 0;
++			int slot = total > 32 ? total % 32 : 0;
++			int chunk = 0;
++			if (first < nin) {
++				first = nin;
++			}
++			while (first < total) {
++				int cnt = 0;
++				n = snprintf(line, sizeof(line), "SMP %s t%d out%d", name, ti, chunk++);
++				while (first < total && cnt < 8) {
++					uint64_t v;
++					if (total <= 32) {
++						v = outer[first];
++					} else {
++						v = outer[(slot + (first - (total - 32))) % 32];
++					}
++					n += snprintf(line + n, sizeof(line) - n, " 0x%llx", v);
++					first++;
++					cnt++;
++				}
++				printf("%s\n", line);
++			}
++		}
+ 	}
+ 	task_unlock(task);
+ 
