@@ -1,0 +1,128 @@
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+index 0e70ba8..c9535c5 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+@@ -70,6 +70,8 @@ IOHIDEventServiceQueue *IOHIDEventServiceQueue::withCapacity(UInt32 size, UInt32
+     dataQueue->_notificationCount = 0;
+     dataQueue->_diagEnqCount = 0;
+     dataQueue->_diagFailCount = 0;
++    dataQueue->_diagClientPid = -1;
++    dataQueue->_diagClientName[0] = 0;
+ 
+     PE_parse_boot_argn("hidq_no_full_msg", &noFullMsg, sizeof(noFullMsg));
+     dataQueue->_options |= (noFullMsg ? kIOHIDEventServiceQueueOptionNoFullNotification : 0);
+@@ -88,6 +90,18 @@ IOHIDEventServiceQueue *IOHIDEventServiceQueue::withCapacity(OSObject *owner, UI
+     return dataQueue;
+ }
+ 
++void IOHIDEventServiceQueue::setDiagClient(int pid, const char *name)
++{
++    _diagClientPid = pid;
++    unsigned i = 0;
++    if (name) {
++        for (; i + 1 < sizeof(_diagClientName) && name[i]; i++) {
++            _diagClientName[i] = name[i];
++        }
++    }
++    _diagClientName[i] = 0;
++}
++
+ UInt32 IOHIDEventServiceQueue::diagHead()
+ {
+     return dataQueue ? __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE) : 0xffffffffu;
+@@ -305,13 +319,13 @@ void IOHIDEventServiceQueue::sendDataAvailableNotification()
+     } else {
+         kr = MACH_SEND_INVALID_DEST;
+     }
+-    if (n <= 12 || (n % 50) == 0 || !portSet || kr != MACH_MSG_SUCCESS) {
+-        IOLog("SWEET HIDQ: notify n=%llu owner=%p portSet=%d port=%p size=%u kr=0x%x head=%u tail=%u\n",
+-            (unsigned long long)n, (void *)_owner, portSet,
+-            (void *)(msgh ? msgh->msgh_remote_port : 0),
+-            (unsigned)(msgh ? msgh->msgh_size : 0),
+-            (unsigned)kr, diagHead(), diagTail());
+-    }
++    /* 0294: log every notification so the stall instant is on record. */
++    IOLog("SWEET HIDQ: notify n=%llu owner=%p portSet=%d port=%p size=%u kr=0x%x head=%u tail=%u pid=%d name=%s\n",
++        (unsigned long long)n, (void *)_owner, portSet,
++        (void *)(msgh ? msgh->msgh_remote_port : 0),
++        (unsigned)(msgh ? msgh->msgh_size : 0),
++        (unsigned)kr, diagHead(), diagTail(),
++        _diagClientPid, _diagClientName);
+ }
+ 
+ //---------------------------------------------------------------------------
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
+index 33838a9..a814648 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.h
+@@ -50,6 +50,8 @@ protected:
+     UInt64                  _notificationCount;
+     UInt64                  _diagEnqCount;
+     UInt64                  _diagFailCount;
++    int                     _diagClientPid;
++    char                    _diagClientName[24];
+ 
+     virtual void sendDataAvailableNotification() APPLE_KEXT_OVERRIDE;
+ 
+@@ -68,6 +70,7 @@ public:
+     inline UInt64 diagNotifyCount() { return _notificationCount; }
+     inline UInt64 diagEnqCount() { return _diagEnqCount; }
+     inline UInt64 diagFailCount() { return _diagFailCount; }
++    void setDiagClient(int pid, const char *name);
+ 
+     virtual Boolean enqueueEvent(IOHIDEvent * event);
+ 
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+index 84c790c..3d15747 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -163,6 +163,7 @@ IOReturn IOHIDEventServiceUserClient::registerNotificationPortGated(mach_port_t
+     _queuePort = port;
+     
+     if (_queue) {
++        _queue->setDiagClient(_diagClientPid, _diagClientName);
+         _queue->setNotificationPort(port);
+     }
+     
+@@ -313,6 +314,8 @@ bool IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void * securit
+     for (int i = 0; i < 5; i++) _diagExternalSel[i] = 0;
+     _diagMemCount = 0;
+     _diagPortCount = 0;
++    _diagClientPid = -1;
++    _diagClientName[0] = 0;
+     IOLog("SWEET HIDUC: init ok\n");
+     if (owningTask) {
+         proc_t p = (proc_t)get_bsdtask_info(owningTask);
+@@ -323,6 +326,11 @@ bool IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void * securit
+             pid = proc_pid(p);
+             proc_name(pid, pname, sizeof(pname));
+         }
++        _diagClientPid = pid;
++        for (unsigned k = 0; k + 1 < sizeof(_diagClientName) && pname[k]; k++) {
++            _diagClientName[k] = pname[k];
++        }
++        _diagClientName[sizeof(_diagClientName) - 1] = 0;
+         IOLog("SWEET HIDUC: client pid=%d name=%s task=%p ts=%llu\n",
+             pid, pname, (void *)owningTask, (unsigned long long)mach_absolute_time());
+     }
+@@ -380,6 +388,7 @@ bool IOHIDEventServiceUserClient::start( IOService * provider )
+     if ( queueSize ) {
+         _queue = IOHIDEventServiceQueue::withCapacity(this, queueSize, qOptions);
+         require(_queue, exit);
++        _queue->setDiagClient(_diagClientPid, _diagClientName);
+     }
+   
+     workLoop = getWorkLoop();
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h
+index f7ffdce..dd21423 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.h
+@@ -73,6 +73,8 @@ private:
+     uint64_t                    _diagExternalSel[5];
+     uint64_t                    _diagMemCount;
+     uint64_t                    _diagPortCount;
++    int                         _diagClientPid;
++    char                        _diagClientName[24];
+   
+     void eventServiceCallback(  IOHIDEventService *             sender,
+                                 void *                          context,
