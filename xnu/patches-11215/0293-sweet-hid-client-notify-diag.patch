@@ -1,0 +1,205 @@
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+index 9fa4fc7..f92ea4d 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+@@ -33,6 +33,22 @@
+ #include "IOHIDDebug.h"
+ #include <os/overflow.h>
+ #include <pexpert/pexpert.h>
++#include <kern/task.h>
++#include <kern/ipc_mig.h>
++#include <sys/proc.h>
++
++/* 0293: identify the calling process in queue notification diagnostics. */
++static void
++sweet_hidq_proc(char *name, size_t namesz, int *pid)
++{
++    proc_t p = (proc_t)get_bsdtask_info(current_task());
++    name[0] = 0;
++    *pid = -1;
++    if (p) {
++        *pid = proc_pid(p);
++        proc_name(*pid, name, namesz);
++    }
++}
+ 
+ #define super IOSharedDataQueue
+ OSDefineMetaClassAndStructors( IOHIDEventServiceQueue, super )
+@@ -215,7 +231,9 @@ Boolean IOHIDEventServiceQueue::enqueueEvent( IOHIDEvent * event )
+     }
+ 
+     UInt64 n = _diagEnqCount;
+-    if (n <= 12 || (n % 100) == 0 || _diagFailCount <= 5) {
++    /* 0293: keep logging the first failures and every 100th failure (head/tail/full). */
++    if (n <= 12 || (n % 100) == 0 || _diagFailCount <= 5 ||
++        (!result && (_diagFailCount <= 20 || (_diagFailCount % 100) == 0))) {
+         UInt32 h2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE);
+         UInt32 t2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED);
+         IOLog("SWEET HIDQ: enq n=%llu owner=%p type=%u evsz=%u datasz=%u head=%u tail=%u newTail=%u ok=%d full=%d opts=0x%x evopts=0x%x h2=%u t2=%u notify=%llu\n",
+@@ -258,8 +276,14 @@ void IOHIDEventServiceQueue::setNotificationPort(mach_port_t port) {
+ 
+     UInt32 h = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE);
+     UInt32 t = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED);
+-    IOLog("SWEET HIDQ: setNotificationPort owner=%p port=%p head=%u tail=%u pending=%d\n",
+-        (void *)_owner, (void *)port, h, t, (h != t) ? 1 : 0);
++    {
++        char pname[32];
++        int pid = -1;
++        sweet_hidq_proc(pname, sizeof(pname), &pid);
++        IOLog("SWEET HIDQ: setNotificationPort owner=%p port=%p head=%u tail=%u pending=%d pid=%d name=%s ts=%llu\n",
++            (void *)_owner, (void *)port, h, t, (h != t) ? 1 : 0, pid, pname,
++            (unsigned long long)mach_absolute_time());
++    }
+ 
+     if (dataQueue->head != dataQueue->tail)
+         sendDataAvailableNotification();
+@@ -272,12 +296,22 @@ void IOHIDEventServiceQueue::sendDataAvailableNotification()
+     _notificationCount++;
+     UInt64 n = _notificationCount;
+     mach_msg_header_t * msgh = (mach_msg_header_t *)notifyMsg;
+-    if (n <= 8 || (n % 100) == 0) {
+-        IOLog("SWEET HIDQ: notify n=%llu owner=%p portSet=%d head=%u tail=%u\n",
+-            (unsigned long long)n, (void *)_owner, (msgh && msgh->msgh_remote_port) ? 1 : 0,
+-            diagHead(), diagTail());
++    int portSet = (msgh && msgh->msgh_remote_port) ? 1 : 0;
++    kern_return_t kr = MACH_MSG_SUCCESS;
++    if (portSet) {
++        /* 0293: same send as IODataQueue::sendDataAvailableNotification, keep the result. */
++        kr = mach_msg_send_from_kernel_with_options(msgh, msgh->msgh_size,
++            MACH64_SEND_TIMEOUT, MACH_MSG_TIMEOUT_NONE);
++    } else {
++        kr = MACH_SEND_INVALID_DEST;
++    }
++    if (n <= 12 || (n % 50) == 0 || !portSet || kr != MACH_MSG_SUCCESS) {
++        IOLog("SWEET HIDQ: notify n=%llu owner=%p portSet=%d port=0x%x size=%u kr=0x%x head=%u tail=%u\n",
++            (unsigned long long)n, (void *)_owner, portSet,
++            (unsigned)(msgh ? msgh->msgh_remote_port : 0),
++            (unsigned)(msgh ? msgh->msgh_size : 0),
++            (unsigned)kr, diagHead(), diagTail());
+     }
+-    super::sendDataAvailableNotification();
+ }
+ 
+ //---------------------------------------------------------------------------
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+index 6f8e255..84c790c 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -102,6 +102,19 @@ IOService * IOHIDEventServiceUserClient::getService( void )
+ //==============================================================================
+ IOReturn IOHIDEventServiceUserClient::clientClose( void )
+ {
++    {
++        proc_t p = (proc_t)get_bsdtask_info(current_task());
++        char pname[32];
++        int pid = -1;
++        pname[0] = 0;
++        if (p) {
++            pid = proc_pid(p);
++            proc_name(pid, pname, sizeof(pname));
++        }
++        IOLog("SWEET HIDUC: clientClose owner=%s pid=%d name=%s ts=%llu\n",
++            _owner ? _owner->getName() : "?", pid, pname,
++            (unsigned long long)mach_absolute_time());
++    }
+     terminate();
+     
+     return kIOReturnSuccess;
+@@ -131,10 +144,21 @@ exit:
+ IOReturn IOHIDEventServiceUserClient::registerNotificationPortGated(mach_port_t port, UInt32 type __unused, UInt32 refCon __unused)
+ {
+     _diagPortCount++;
+-    IOLog("SWEET HIDUC: registerNotificationPort n=%llu owner=%s port=%p type=%u refCon=%u queue=%p head=%u tail=%u oldPort=%p\n",
+-        (unsigned long long)_diagPortCount, _owner ? _owner->getName() : "?", (void *)port,
+-        (unsigned)type, (unsigned)refCon, _queue,
+-        _queue ? _queue->diagHead() : 0, _queue ? _queue->diagTail() : 0, (void *)_queuePort);
++    {
++        proc_t p = (proc_t)get_bsdtask_info(current_task());
++        char pname[32];
++        int pid = -1;
++        pname[0] = 0;
++        if (p) {
++            pid = proc_pid(p);
++            proc_name(pid, pname, sizeof(pname));
++        }
++        IOLog("SWEET HIDUC: registerNotificationPort n=%llu owner=%s port=%p type=%u refCon=%u queue=%p head=%u tail=%u oldPort=%p pid=%d name=%s ts=%llu\n",
++            (unsigned long long)_diagPortCount, _owner ? _owner->getName() : "?", (void *)port,
++            (unsigned)type, (unsigned)refCon, _queue,
++            _queue ? _queue->diagHead() : 0, _queue ? _queue->diagTail() : 0, (void *)_queuePort,
++            pid, pname, (unsigned long long)mach_absolute_time());
++    }
+     releaseNotificationPort(_queuePort);
+     _queuePort = port;
+     
+@@ -290,6 +314,18 @@ bool IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void * securit
+     _diagMemCount = 0;
+     _diagPortCount = 0;
+     IOLog("SWEET HIDUC: init ok\n");
++    if (owningTask) {
++        proc_t p = (proc_t)get_bsdtask_info(owningTask);
++        char pname[32];
++        int pid = -1;
++        pname[0] = 0;
++        if (p) {
++            pid = proc_pid(p);
++            proc_name(pid, pname, sizeof(pname));
++        }
++        IOLog("SWEET HIDUC: client pid=%d name=%s task=%p ts=%llu\n",
++            pid, pname, (void *)owningTask, (unsigned long long)mach_absolute_time());
++    }
+     
+ exit:
+     return result;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 1a3ecbd..dcf5d07 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -29,6 +29,8 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <kern/clock.h>
++#include <kern/task.h>
++#include <sys/proc.h>
+ 
+ /*
+  * Presented (logical) display size: ADT /arm-io/disp0 canvas-width/height
+@@ -197,6 +199,19 @@ IOHIDEventService::handleOpen(IOService *client, IOOptionBits options __unused,
+ 		}
+ 	}
+ 	IOLockUnlock(_clientLock);
++	{
++		proc_t p = (proc_t)get_bsdtask_info(current_task());
++		char pname[32];
++		int pid = -1;
++		pname[0] = 0;
++		if (p) {
++			pid = proc_pid(p);
++			proc_name(pid, pname, sizeof(pname));
++		}
++		IOLog("SWEET HID: handleOpen %s client=%s ok=%d pid=%d name=%s ts=%llu\n",
++		    getName(), client ? client->getName() : "?", ok ? 1 : 0, pid, pname,
++		    (unsigned long long)mach_absolute_time());
++	}
+ 	return ok;
+ }
+ 
+@@ -216,6 +231,19 @@ IOHIDEventService::handleClose(IOService *client, IOOptionBits options __unused)
+ 		_clients = next;
+ 	}
+ 	IOLockUnlock(_clientLock);
++	{
++		proc_t p = (proc_t)get_bsdtask_info(current_task());
++		char pname[32];
++		int pid = -1;
++		pname[0] = 0;
++		if (p) {
++			pid = proc_pid(p);
++			proc_name(pid, pname, sizeof(pname));
++		}
++		IOLog("SWEET HID: handleClose %s client=%s pid=%d name=%s ts=%llu\n",
++		    getName(), client ? client->getName() : "?", pid, pname,
++		    (unsigned long long)mach_absolute_time());
++	}
+ }
+ 
+ bool
