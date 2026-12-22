@@ -1,0 +1,31 @@
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp
+@@ -215,7 +215,7 @@
+     }
+ 
+     UInt64 n = _diagEnqCount;
+-    if (n <= 12 || (n % 100) == 0 || !result || _diagFailCount <= 5) {
++    if (n <= 12 || (n % 100) == 0 || !result) {
+         UInt32 h2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE);
+         UInt32 t2 = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED);
+         IOLog("SWEET HIDQ: enq n=%llu owner=%p type=%u evsz=%u datasz=%u head=%u tail=%u newTail=%u ok=%d full=%d opts=0x%x evopts=0x%x h2=%u t2=%u notify=%llu\n",
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -686,7 +686,7 @@
+     if (kr != kIOReturnSuccess) {
+         _diagCallbackFailCount++;
+     }
+-    if (n <= 8 || (n % 100) == 0 || kr != kIOReturnSuccess || _diagCallbackFailCount <= 5) {
++    if (n <= 8 || (n % 100) == 0 || kr != kIOReturnSuccess) {
+         IOLog("SWEET HIDUC: callback n=%llu owner=%s type=%u ev=%p gate=%p kr=0x%x events=%llu dropped=%u fail=%llu head=%u tail=%u\n",
+             (unsigned long long)n, _owner ? _owner->getName() : "?",
+             event ? (unsigned)event->getType() : 0, event, _commandGate, (unsigned)kr,
+@@ -714,7 +714,7 @@
+             IOHID_DEBUG(kIOHIDDebugCode_HIDEventServiceEnqueueFail, event->getTimeStampOfType(kIOHIDEventTimestampTypeDefault), event->getOptions() & kIOHIDEventOptionContinuousTime, 0, 0);
+         }
+         UInt64 n = _eventCount;
+-        if (n <= 8 || (n % 100) == 0 || !result || _droppedEventCount <= 5) {
++        if (n <= 8 || (n % 100) == 0 || !result) {
+             IOLog("SWEET HIDUC: enqueueGated n=%llu owner=%s type=%u ok=%d dropped=%u qhead=%u qtail=%u notify=%llu\n",
+                 (unsigned long long)n, _owner ? _owner->getName() : "?",
+                 (unsigned)event->getType(), result ? 1 : 0, (unsigned)_droppedEventCount,
