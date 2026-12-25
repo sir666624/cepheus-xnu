@@ -1,0 +1,47 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e2afcd5..a42a08c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3644,7 +3644,29 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			ret = fFB->swapWait((uint32_t)args->scalarInput[0]);   /* 0216: done = latched on the panel */
+ 		}
+ 		break;
+-	default:
++	default: {
++		/*
++		 * 0323: iOS 18 backboardd / IOMobileFramebuffer calls selectors this driver does not
++		 * implement (observed on fast0322):
++		 *  15 in2 out1, 17 in3084, 22 in1, 27 out3084, 29 out8, 33 in1, 50 in2,
++		 *  55 in72, 57 out1, 68 in1+8, 74 in1 out2+64, 79 in2 out44, 84 in4, 88 in1.
++		 * Real semantics (iOS 18 IOMobileFramebuffer / QuartzCore disassembly):
++		 *  - 29 GetDisplayArea: struct out, 8 bytes read by QuartzCore as two float32
++		 *    (candidate: {1125.0f, 2436.0f} = panel size, same as GetDisplaySize); no public definition of the pair.
++		 *  - 57 scalar query: 0.
++		 *  - 74 (scalar 0/0, zeroed 64-byte struct: no frame info) and every other
++		 *    unknown selector stay success with zeroed outputs.
++		 * Keep GetID=0 / no IOMFBUUID.
++		 */
++		uint64_t in0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
++		uint64_t in1 = args->scalarInputCount > 1 ? args->scalarInput[1] : 0;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET FB: %s UNHANDLED sel %u in=%u/%u out=%u/%u in0=0x%llx in1=0x%llx\n",
++		    name, selector, args->scalarInputCount, args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputSize,
++		    (unsigned long long)in0, (unsigned long long)in1);
++		ret = kIOReturnSuccess;
+ 		break;
+ 	}
+ 
+@@ -3653,6 +3675,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	}
+ 	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
++		if (selector == 29 && args->structureOutputSize >= 8) {
++			/* 29 GetDisplayArea: QuartzCore reads the 8-byte struct as two float32. */
++			float area[2] = { (float)fFB->fLogicalW, (float)fFB->fLogicalH };
++			memcpy(args->structureOutput, area, sizeof(area));
++		}
+ 	}
+ 	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
+ 		if (selector < 64) {
