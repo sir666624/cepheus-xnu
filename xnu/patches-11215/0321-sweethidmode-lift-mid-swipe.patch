@@ -1,0 +1,17 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 0000000..0000000 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1791,6 +1791,11 @@ SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (self->fTestMode == 1 || self->fTestMode == 2) {
+ 		bool presented = sweet_fb_swap_total() != 0;
+ 		if (presented) {
+ 			if (self->fTestMode == 1) {
++				/* 0321: never leave a synthetic finger stuck mid-swipe */
++				if (self->fSwipeStep > 0) {
++					sweet_hid_touch(0, 0, 540, 2300 - (int)(self->fSwipeStep - 1) * 200);
++					self->fSwipeStep = 0;
++				}
+ 				return;
+ 			}
+ 			static const int xs[4] = { 119, 400, 681, 962 };
