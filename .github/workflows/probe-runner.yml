@@ -1,0 +1,16 @@
+name: probe-runner
+on:
+  workflow_dispatch:
+jobs:
+  ubu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo PROBE_UBUNTU_OK
+  mac15:
+    runs-on: macos-15
+    steps:
+      - run: echo PROBE_MAC15_OK
+  mac15intel:
+    runs-on: macos-15-intel
+    steps:
+      - run: echo PROBE_MAC15INTEL_OK
