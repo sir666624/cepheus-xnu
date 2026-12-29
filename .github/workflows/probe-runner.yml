@@ -6,6 +6,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo PROBE_UBUNTU_OK
+  mac13:
+    runs-on: macos-13
+    steps:
+      - run: echo PROBE_MAC13_OK
+  mac14:
+    runs-on: macos-14
+    steps:
+      - run: echo PROBE_MAC14_OK
   mac15:
     runs-on: macos-15
     steps:
@@ -14,3 +22,11 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - run: echo PROBE_MAC15INTEL_OK
+  maclatest:
+    runs-on: macos-latest
+    steps:
+      - run: echo PROBE_MACLATEST_OK
+  mac26:
+    runs-on: macos-26
+    steps:
+      - run: echo PROBE_MAC26_OK
