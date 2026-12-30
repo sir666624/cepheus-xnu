@@ -1,0 +1,99 @@
+version: 2.1
+
+jobs:
+  build:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
+    environment:
+      DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+      DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+      MACOS_VERSION: "15.3"
+      KERNEL_CONFIG: DEVELOPMENT
+      MACHINE_CONFIG: SWEET
+      CCACHE: ccache
+      CCACHE_DIR: /tmp/ccache
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 2G
+      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - checkout
+      - run:
+          name: Fetch build script
+          command: |
+            set -euo pipefail
+            git init -q dxb
+            git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+            git -C dxb checkout -q FETCH_HEAD
+            if [[ "$MACOS_VERSION" != 15.* ]]; then
+              echo "only the xnu-11215 (macOS 15.x) series is carried in this repo"; exit 1
+            fi
+            for f in xnu/patches-11215/*.patch xnu/patches-11215/*.sh; do
+              [ -e "$f" ] || continue
+              cp "$f" "dxb/patches/15.0/sweet-$(basename "$f")"
+            done
+            cp xnu/cepheus_touch_11215.c xnu/cepheus_fts_events.h xnu/cepheus_clock_status.h \
+               xnu/cepheus_gpi_layout.h xnu/cepheus_i2c_bitbang.h \
+               xnu/cepheus_soc.c xnu/cepheus_soc.h xnu/cepheus_cpu_policy.h dxb/patches/15.0/
+            PDIR=dxb/patches/15.0
+            sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+            grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
+            python3 - <<'PY'
+            p = 'dxb/build.sh'
+            s = open(p).read()
+            needle = '                warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"\n'
+            assert needle in s, 'build.sh patches() layout changed; update the fatal-patch hook'
+            s = s.replace(needle, needle + '                case "$(basename "${PATCH}")" in [0-9]*|sweet-*) error "our patch does not apply: ${PATCH}"; exit 1 ;; esac\n')
+            open(p, 'w').write(s)
+            PY
+            ls "$PDIR" | tail -8
+      - run:
+          name: Deps (stubs + jq/cmake/ninja)
+          command: |
+            set -euo pipefail
+            echo "host arch: $(uname -m); xcode: $(xcode-select -p)"
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+            cat <<'EOF' | sudo tee /usr/local/bin/ccache >/dev/null
+            #!/bin/sh
+            case "$1" in
+              --version) echo "ccache 0.0 (passthrough)"; exit 0 ;;
+              --print-stats) echo "cache_miss 0"; exit 0 ;;
+              -z|-C|-p|-s) exit 0 ;;
+            esac
+            exec "$@"
+            EOF
+            sudo chmod +x /usr/local/bin/gum /usr/local/bin/xcodes /usr/local/bin/ccache
+            for t in jq cmake ninja; do
+              command -v "$t" >/dev/null 2>&1 || brew install "$t"
+            done
+            xcodebuild -version
+            xcrun --find iig || true
+            python3 --version; git --version; make --version | head -1
+      - run:
+          name: Build
+          no_output_timeout: 50m
+          command: |
+            set +e
+            cd dxb
+            MAKEFLAGS=-k bash build.sh > build.log 2>&1
+            rc=$?
+            grep -aE "error:|our patch does not apply|Staged|Applying patch|Skipping patch" build.log | grep -v "warning" | tail -200
+            tail -40 build.log
+            exit $rc
+      - run:
+          name: Verify and collect
+          when: always
+          command: |
+            set -euo pipefail
+            mkdir -p out
+            if [ -f dxb/build.log ]; then
+              grep -aE "Applying patch:|our patch does not apply" dxb/build.log | tail -15 || true
+              gzip -c dxb/build.log > out/build.log.gz || true
+            fi
+            cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+            ls -la out
+            (cd out && shasum -a 256 kernel.* > SHA256SUMS 2>/dev/null || true)
+      - store_artifacts:
+          path: out
