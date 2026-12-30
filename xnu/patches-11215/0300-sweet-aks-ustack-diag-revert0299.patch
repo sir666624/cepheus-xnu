@@ -9,16 +9,17 @@ identified from the next boot log.
 ---
 --- a/iokit/Kernel/arm/SweetKeyStore.cpp
 +++ b/iokit/Kernel/arm/SweetKeyStore.cpp
-@@ -24,6 +24,8 @@
+@@ -24,6 +24,9 @@
  #include <IOKit/IOMemoryDescriptor.h>
  #include <libkern/c++/OSString.h>
  #include <sys/proc.h>
 +#include <kern/thread.h>
++#include <arm/thread.h>
 +#include <libkern/copyio.h>
  
  /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
  enum {
-@@ -56,19 +58,18 @@
+@@ -56,19 +59,18 @@
  #define SWEET_AKS_SYSTEM_HANDLE 0
  
  /*
@@ -46,7 +47,7 @@ identified from the next boot log.
  
  /* Set by aks_lock_device (selectors 8/32), cleared by aks_unlock_device (selector 9). */
  static bool sweet_aks_device_locked = false;
-@@ -153,22 +154,19 @@
+@@ -153,22 +155,19 @@
  
  /*
   * Device state (selector 17/35): a DER SET of key/INTEGER pairs that libaks
@@ -75,7 +76,7 @@ identified from the next boot log.
  		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
  	};
  	uint8_t buf[128];
-@@ -261,6 +259,52 @@
+@@ -261,6 +260,52 @@
  	return sweet_aks_struct_out(args, buf + SWEET_AKS_WRAP_HDR, len - SWEET_AKS_WRAP_HDR);
  }
  
@@ -128,7 +129,7 @@ identified from the next boot log.
  IOReturn
  AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
      __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
-@@ -342,6 +386,7 @@
+@@ -342,6 +387,7 @@
  
  	char name[32];
  	proc_selfname(name, sizeof(name));
