@@ -1,0 +1,37 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: AppleKeyStore send real lock-state AKSEvent ID (0xe3ffd00d)
+
+0302 sent message type 1 with no payload, which matches neither
+kAppleKeyStoreLockStateChangeMessage (0xe3ffd00d) nor
+kAppleKeyStoreFirstUnlockMessage (0xe3ffd00f); securityd's
+aksNotificationCallback (KeyStoreEvents.c) only handles those two IDs,
+and MobileKeyBag's AKSEvents handler likewise waits for the real ID, so
+the notification was ignored. Send the real lock-state-change event with
+the device handle (-3) payload used by AppleSEPKeyStore's DeviceLock
+announce(), and log the send result. Trigger point unchanged.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -101,13 +101,20 @@
+ 	return true;
+ }
+ 
+-/* Tell AKSEventsRegister clients (SBFMobileKeyBag) that the screen lock state changed. */
++/* kAppleKeyStoreLockStateChangeMessage in AppleKeyStoreDefs.h / KeyStoreEvents.c. */
++#define SWEET_AKS_LOCK_STATE_CHANGED_MSG 0xe3ffd00d
++
++/* Tell AKSEventsRegister clients (SBFMobileKeyBag, securityd) that the lock state changed. */
+ extern "C" void
+ sweet_aks_notify_lock_state(void)
+ {
+ 	AppleKeyStore *aks = gSweetAppleKeyStore;
+ 	if (aks != NULL) {
+-		aks->messageClients((UInt32)1, NULL, 0);
++		int32_t handle = -3; /* kDeviceHandle, as AppleSEPKeyStore announces */
++		IOReturn rc = aks->messageClients(SWEET_AKS_LOCK_STATE_CHANGED_MSG,
++		    &handle, sizeof(handle));
++		IOLog("SWEET AKS: lock-state event 0x%x sent rc=0x%x\n",
++		    SWEET_AKS_LOCK_STATE_CHANGED_MSG, rc);
+ 	}
+ }
+ 
