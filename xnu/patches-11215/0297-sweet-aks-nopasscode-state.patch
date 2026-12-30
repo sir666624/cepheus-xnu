@@ -1,0 +1,83 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: AppleKeyStore report reference no-passcode state (0297)
+
+fast0385 (0296) latched the software lock and reported sls=1 while latched,
+but ss stayed 0x4 (kStateNoPasscode missing) and SpringBoard then spun in a
+23 Hz sel35/17 loop while the screen was off. The reference keybag for an
+initialized device without a passcode reports stateFlags()=0x6
+(noPasscode|unlockedSinceBoot) and lockState()=3 (kLockDisabled), and neither
+query changes while the software screen-lock latch is set. Keep selectors
+8/32 answering success and latching, and selector 9 clearing the latch and
+succeeding (the NotPermitted empty-passcode path in the reference is only for
+the macOS loginwindow soft screen-lock).
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -56,14 +56,18 @@
+ #define SWEET_AKS_SYSTEM_HANDLE 0
+ 
+ /*
+- * aks lock state bits (aks_get_lock_state): bit 2 is "unlocked since boot"
+- * (MobileKeyBag MKBDeviceUnlockedSinceBoot); clear lock bits = unlocked.
+- */
+-#define SWEET_AKS_LOCK_STATE    0x4
+-
+-/* aks_device_state sls (MKBGetDeviceLockState) values for a device without a passcode. */
+-#define SWEET_AKS_LOCK_DISABLED 0x3u    /* no passcode set, unlocked */
+-#define SWEET_AKS_LOCK_LOCKED   0x1u    /* software screen lock latched */
++ * aks lock state bits (aks_get_lock_state, selector 7): kStateNoPasscode (0x2) |
++ * kStateUnlockedSinceBoot (0x4), the reference keybag stateFlags() for an
++ * initialized device without a passcode. ss in selectors 17/35 is the same value.
++ */
++#define SWEET_AKS_LOCK_STATE    0x6
++
++/*
++ * aks_device_state sls (MKBGetDeviceLockState) for a device without a passcode:
++ * kLockDisabled (3). The state never becomes locked: selectors 8/32 only set
++ * the software screen-lock latch below and state queries ignore it.
++ */
++#define SWEET_AKS_LOCK_DISABLED 0x3u
+ 
+ /* Set by aks_lock_device (selectors 8/32), cleared by aks_unlock_device (selector 9). */
+ static bool sweet_aks_device_locked = false;
+@@ -147,22 +151,20 @@
+ }
+ 
+ /*
+- * Device state (selector 17): a DER SET of key/INTEGER pairs that libaks
+- * decode_extended_state reads: ss state, sls lock state (MKBGetDeviceLockState:
+- * 3 = unlocked without passcode, 1 = locked), sb backoff, sfa failed
++ * Device state (selector 17/35): a DER SET of key/INTEGER pairs that libaks
++ * decode_extended_state reads: ss state (0x6: no passcode, unlocked since
++ * boot), sls lock state (3: disabled, no passcode set), sb backoff, sfa failed
+  * attempts, sgs generation, sas assertions, sgpe grace period, srcd recovery
+- * countdown.
++ * countdown. Both stay constant while a software screen-lock latch is set.
+  */
+ static IOReturn
+ sweet_aks_device_state(IOExternalMethodArguments *args)
+ {
+-	const uint8_t lock_state = sweet_aks_device_locked ?
+-	    SWEET_AKS_LOCK_LOCKED : SWEET_AKS_LOCK_DISABLED;
+-	const struct {
++	static const struct {
+ 		const char *key;
+ 		uint8_t value;
+ 	} fields[] = {
+-		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", lock_state }, { "sb", 0 }, { "sfa", 0 },
++		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", SWEET_AKS_LOCK_DISABLED }, { "sb", 0 }, { "sfa", 0 },
+ 		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
+ 	};
+ 	uint8_t buf[128];
+@@ -287,7 +289,10 @@
+ 		args->scalarOutputCount = 0;
+ 		break;
+ 	case kAKSUnlockDevice:
+-		sweet_aks_device_locked = false;
++		/* Empty-passcode unlock succeeds on a device without a passcode; clear the latch. */
++		if (sweet_aks_device_locked) {
++			sweet_aks_device_locked = false;
++		}
+ 		args->scalarOutputCount = 0;
+ 		break;
+ 	case kAKSGetSystem:
