@@ -14,7 +14,7 @@ identified from the next boot log.
  #include <libkern/c++/OSString.h>
  #include <sys/proc.h>
 +#include <kern/thread.h>
-+#include <arm/thread.h>
++#include <mach/thread_status.h>
 +#include <libkern/copyio.h>
 +
 +extern "C" arm_saved_state_t *get_user_regs(thread_t);
