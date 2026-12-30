@@ -11,7 +11,7 @@ jobs:
       MACOS_VERSION: "15.3"
       KERNEL_CONFIG: DEVELOPMENT
       MACHINE_CONFIG: SWEET
-      CCACHE: ccache
+      CCACHE: /usr/local/bin/ccache
       CCACHE_DIR: /tmp/ccache
       CCACHE_COMPRESS: "1"
       CCACHE_MAXSIZE: 2G
@@ -48,6 +48,8 @@ jobs:
             printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
             printf '%s\n' '#!/bin/sh' 'case "$1" in' '  --version) echo "ccache 0.0 (passthrough)"; exit 0 ;;' '  --print-stats) echo "cache_miss 0"; exit 0 ;;' '  -z|-C|-p|-s) exit 0 ;;' 'esac' 'exec "$@"' | sudo tee /usr/local/bin/ccache >/dev/null
             sudo chmod +x /usr/local/bin/gum /usr/local/bin/xcodes /usr/local/bin/ccache
+            ls -l /usr/local/bin/ccache
+            /usr/local/bin/ccache --version
             for t in jq cmake ninja; do
               command -v "$t" >/dev/null 2>&1 || brew install "$t"
             done
