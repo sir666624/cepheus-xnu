@@ -1,0 +1,35 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: AKS ustack diagnostic sample every 25th call
+
+0300's per-selector cap of 12 filled during SpringBoard startup, before the
+post-lock loop. Sample every 25th SpringBoard call per selector (up to 200)
+so the next boot records the actual loop stack.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -269,19 +269,24 @@
+ static void
+ sweet_aks_log_ustack(uint32_t selector, const char *name)
+ {
++	static unsigned int calls[64];
+ 	static unsigned int logged[64];
+ 	arm_saved_state_t *ss;
+ 	arm_saved_state64_t *st;
+ 	uint64_t fp, bt[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+ 	unsigned int n = 0;
+ 
+-	if (selector >= 64 || logged[selector] >= 12 || strcmp(name, "SpringBoard") != 0) {
++	if (selector >= 64 || strcmp(name, "SpringBoard") != 0) {
+ 		return;
+ 	}
+ 	if (selector != 8 && selector != 9 && selector != 17 && selector != 26 &&
+ 	    selector != 27 && selector != 32 && selector != 35) {
+ 		return;
+ 	}
++	calls[selector]++;
++	if ((calls[selector] % 25) != 1 || logged[selector] >= 200) {
++		return;
++	}
+ 	ss = get_user_regs(current_thread());
+ 	if (ss == NULL || !is_saved_state64(ss)) {
+ 		return;
