@@ -62,7 +62,7 @@ selector 9. Selector 7 keeps returning the unlocked-since-boot bit 0x4.
  	} fields[] = {
 -		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", SWEET_AKS_LOCK_DISABLED }, { "sb", 0 }, { "sfa", 0 },
 +		{ "ss", (uint8_t)(SWEET_AKS_LOCK_STATE | (locked ? SWEET_AKS_LOCKED_BIT : 0u)) },
-+		{ "sls", locked ? SWEET_AKS_LOCK_LOCKED : SWEET_AKS_LOCK_UNLOCKED },
++		{ "sls", (uint8_t)(locked ? SWEET_AKS_LOCK_LOCKED : SWEET_AKS_LOCK_UNLOCKED) },
 +		{ "sb", 0 }, { "sfa", 0 },
  		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
  	};
