@@ -1,0 +1,77 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: AppleKeyStore latch software screen-lock state (0296)
+
+SpringBoard still spins in a 23 Hz sel26/27/35/8 loop after an automatic
+lock because selector 8/32 succeeds but selector 17/35 device state keeps
+reporting sls=0 (unlocked). Latch the software lock on selectors 8/32,
+clear it on selector 9, and report sls=1 while locked and sls=3 (no
+passcode set, unlocked) otherwise. Keep ss and selector 7 at 0x4 as the
+reference asserts.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -61,6 +61,13 @@
+  */
+ #define SWEET_AKS_LOCK_STATE    0x4
+ 
++/* aks_device_state sls (MKBGetDeviceLockState) values for a device without a passcode. */
++#define SWEET_AKS_LOCK_DISABLED 0x3u    /* no passcode set, unlocked */
++#define SWEET_AKS_LOCK_LOCKED   0x1u    /* software screen lock latched */
++
++/* Set by aks_lock_device (selectors 8/32), cleared by aks_unlock_device (selector 9). */
++static bool sweet_aks_device_locked = false;
++
+ class AppleKeyStore : public IOService {
+ 	OSDeclareDefaultStructors(AppleKeyStore);
+ 
+@@ -142,17 +149,20 @@
+ /*
+  * Device state (selector 17): a DER SET of key/INTEGER pairs that libaks
+  * decode_extended_state reads: ss state, sls lock state (MKBGetDeviceLockState:
+- * 0 = unlocked), sb backoff, sfa failed attempts, sgs generation, sas
+- * assertions, sgpe grace period, srcd recovery countdown.
++ * 3 = unlocked without passcode, 1 = locked), sb backoff, sfa failed
++ * attempts, sgs generation, sas assertions, sgpe grace period, srcd recovery
++ * countdown.
+  */
+ static IOReturn
+ sweet_aks_device_state(IOExternalMethodArguments *args)
+ {
+-	static const struct {
++	const uint8_t lock_state = sweet_aks_device_locked ?
++	    SWEET_AKS_LOCK_LOCKED : SWEET_AKS_LOCK_DISABLED;
++	const struct {
+ 		const char *key;
+ 		uint8_t value;
+ 	} fields[] = {
+-		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
++		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", lock_state }, { "sb", 0 }, { "sfa", 0 },
+ 		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
+ 	};
+ 	uint8_t buf[128];
+@@ -262,9 +272,6 @@
+ 	case kAKSOpen:
+ 	case kAKSUnloadBag:
+ 	case kAKSSetSystem:
+-	case kAKSUnlockDevice:
+-	case kAKSLockDevice:
+-	case kAKSLockDevice2:
+ 	case kAKSUnlockBag:
+ 	case kAKSLockBag:
+ 	case kAKSAssertHold:
+@@ -274,6 +281,15 @@
+ 	case kAKSNotifyStateSet:
+ 		args->scalarOutputCount = 0;
+ 		break;
++	case kAKSLockDevice:
++	case kAKSLockDevice2:
++		sweet_aks_device_locked = true;
++		args->scalarOutputCount = 0;
++		break;
++	case kAKSUnlockDevice:
++		sweet_aks_device_locked = false;
++		args->scalarOutputCount = 0;
++		break;
+ 	case kAKSGetSystem:
+ 		if (out_scalars < 1) {
+ 			ret = kIOReturnBadArgument;
