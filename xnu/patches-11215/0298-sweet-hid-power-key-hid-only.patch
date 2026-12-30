@@ -1,0 +1,31 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: SweetHID power key only reports HID usage 0x30 (0298)
+
+fast0385 logs show key 0 down taking two paths: sweet_hid_key() dispatches
+the HID power report to backboardd and also calls sweet_fb_power_key_toggle()
+directly in the kernel. The two collide (display on then off/on in the same
+second), leaving the screen toggled without iOS repainting. Drop the direct
+toggle and the extern; the power key now only goes through the HID path
+like the volume keys, so backboardd decides display on/off and calls
+RequestPowerChange itself. The SweetFramebuffer toggle code is unchanged.
+---
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -64,7 +64,6 @@
+ 
+ extern "C" uint64_t mach_absolute_time(void);
+ extern "C" void sweet_stage_mark(unsigned int bit);
+-extern "C" void sweet_fb_power_key_toggle(void);
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -2091,9 +2090,6 @@
+ 		return;
+ 	}
+ 	gSweetButtons->key(usages[key], down != 0);
+-	if (key == 0 && down) {
+-		sweet_fb_power_key_toggle();
+-	}
+ }
+ 
+ extern "C" void
