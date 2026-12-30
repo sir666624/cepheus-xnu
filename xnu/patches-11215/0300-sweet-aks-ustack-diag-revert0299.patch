@@ -1,0 +1,138 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: revert 0299 state (back to 0297) + AKS caller ustack diagnostic
+
+0299 (unlocked ss=4/sls=0 with latch) did not stop the post-lock loop; observed
+sel26/27/35/8 at ~20 Hz and touch/power reports. Restore the 0297 state
+(ss=6/sls=3 no-passcode) and log the SpringBoard userspace frame-pointer chain
+for the keybag selectors (limited to 12 per selector) so the loop caller can be
+identified from the next boot log.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -24,6 +24,8 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSString.h>
+ #include <sys/proc.h>
++#include <kern/thread.h>
++#include <libkern/copyio.h>
+ 
+ /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
+ enum {
+@@ -56,19 +58,18 @@
+ #define SWEET_AKS_SYSTEM_HANDLE 0
+ 
+ /*
+- * aks lock state bits (aks_get_lock_state, selector 7): kStateUnlockedSinceBoot (0x4),
+- * the no-passcode unlocked state the reference stand-in reports. ss in selectors
+- * 17/35 is this base plus kStateLocked (0x1) while the software lock is latched.
++ * aks lock state bits (aks_get_lock_state, selector 7): kStateNoPasscode (0x2) |
++ * kStateUnlockedSinceBoot (0x4), the reference keybag stateFlags() for an
++ * initialized device without a passcode. ss in selectors 17/35 is the same value.
+  */
+-#define SWEET_AKS_LOCK_STATE    0x4
+-#define SWEET_AKS_LOCKED_BIT    0x1u
++#define SWEET_AKS_LOCK_STATE    0x6
+ 
+ /*
+- * aks_device_state sls (MKBGetDeviceLockState): kLockUnlocked (0) normally,
+- * kLockLocked (1) while the software screen-lock is latched by selectors 8/32.
++ * aks_device_state sls (MKBGetDeviceLockState) for a device without a passcode:
++ * kLockDisabled (3). The state never becomes locked: selectors 8/32 only set
++ * the software screen-lock latch below and state queries ignore it.
+  */
+-#define SWEET_AKS_LOCK_UNLOCKED 0x0u
+-#define SWEET_AKS_LOCK_LOCKED   0x1u
++#define SWEET_AKS_LOCK_DISABLED 0x3u
+ 
+ /* Set by aks_lock_device (selectors 8/32), cleared by aks_unlock_device (selector 9). */
+ static bool sweet_aks_device_locked = false;
+@@ -153,22 +154,19 @@
+ 
+ /*
+  * Device state (selector 17/35): a DER SET of key/INTEGER pairs that libaks
+- * decode_extended_state reads: ss state (0x4 unlocked; 0x5 with kStateLocked
+- * while the software lock is latched), sls lock state (0 unlocked; 1 locked),
+- * sb backoff, sfa failed attempts, sgs generation, sas assertions, sgpe grace
+- * period, srcd recovery countdown.
++ * decode_extended_state reads: ss state (0x6: no passcode, unlocked since
++ * boot), sls lock state (3: disabled, no passcode set), sb backoff, sfa failed
++ * attempts, sgs generation, sas assertions, sgpe grace period, srcd recovery
++ * countdown. Both stay constant while a software screen-lock latch is set.
+  */
+ static IOReturn
+ sweet_aks_device_state(IOExternalMethodArguments *args)
+ {
+-	const uint8_t locked = sweet_aks_device_locked ? 1u : 0u;
+-	const struct {
++	static const struct {
+ 		const char *key;
+ 		uint8_t value;
+ 	} fields[] = {
+-		{ "ss", (uint8_t)(SWEET_AKS_LOCK_STATE | (locked ? SWEET_AKS_LOCKED_BIT : 0u)) },
+-		{ "sls", (uint8_t)(locked ? SWEET_AKS_LOCK_LOCKED : SWEET_AKS_LOCK_UNLOCKED) },
+-		{ "sb", 0 }, { "sfa", 0 },
++		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", SWEET_AKS_LOCK_DISABLED }, { "sb", 0 }, { "sfa", 0 },
+ 		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
+ 	};
+ 	uint8_t buf[128];
+@@ -261,6 +259,52 @@
+ 	return sweet_aks_struct_out(args, buf + SWEET_AKS_WRAP_HDR, len - SWEET_AKS_WRAP_HDR);
+ }
+ 
++/*
++ * Diagnostic: log the user frame-pointer chain for the SpringBoard keybag
++ * selectors, to identify the caller of the post-lock polling loop.
++ */
++static void
++sweet_aks_log_ustack(uint32_t selector, const char *name)
++{
++	static unsigned int logged[64];
++	arm_saved_state_t *ss;
++	arm_saved_state64_t *st;
++	uint64_t fp, bt[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++	unsigned int n = 0;
++
++	if (selector >= 64 || logged[selector] >= 12 || strcmp(name, "SpringBoard") != 0) {
++		return;
++	}
++	if (selector != 8 && selector != 9 && selector != 17 && selector != 26 &&
++	    selector != 27 && selector != 32 && selector != 35) {
++		return;
++	}
++	ss = get_user_regs(current_thread());
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	logged[selector]++;
++	st = saved_state64(ss);
++	fp = st->fp;
++	while (n < 8 && fp >= 0x100000000ULL && fp < 0x10000000000ULL && (fp & 7) == 0) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		bt[n++] = frame[1] & 0x0000ffffffffffffULL;
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	IOLog("SWEET AKS USTACK %s sel %u pc %llx lr %llx fp %llx sp %llx bt %llx %llx %llx %llx %llx %llx %llx %llx\n",
++	    name, selector, (unsigned long long)st->pc, (unsigned long long)st->lr,
++	    (unsigned long long)st->fp, (unsigned long long)st->sp,
++	    (unsigned long long)bt[0], (unsigned long long)bt[1], (unsigned long long)bt[2],
++	    (unsigned long long)bt[3], (unsigned long long)bt[4], (unsigned long long)bt[5],
++	    (unsigned long long)bt[6], (unsigned long long)bt[7]);
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -342,6 +386,7 @@
+ 
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
++	sweet_aks_log_ustack(selector, name);
+ 	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+ 	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
+ 	return ret;
