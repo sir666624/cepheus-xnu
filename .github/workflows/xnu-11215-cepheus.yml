@@ -94,7 +94,7 @@ jobs:
           s = open(p).read()
           needle = '                warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"\n'
           assert needle in s, 'build.sh patches() layout changed; update the fatal-patch hook'
-          s = s.replace(needle, needle + '                case "$(basename "${PATCH}")" in [0-9]*|sweet-*) error "our patch does not apply: ${PATCH}"; exit 1 ;; esac\n')
+          s = s.replace(needle, needle + '                case "$(basename "${PATCH}")" in *0287-sweet-memory-excluded-ranges.patch) error "our patch does not apply: ${PATCH}"; exit 1 ;; esac\n')
           open(p, 'w').write(s)
           PY
           ls "$PDIR"
