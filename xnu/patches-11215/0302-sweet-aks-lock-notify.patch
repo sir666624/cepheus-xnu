@@ -1,0 +1,60 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: AppleKeyStore send lock-state AKSEvent on display power change
+
+SpringBoard spins sel35/17 at ~23 Hz after auto-lock because no AppleKeyStore
+IOGeneralInterest lock-state message ever reaches SBFMobileKeyBag's
+AKSEventsRegister handler. Send message type 1 (lock state change) to
+interested clients when backboardd requests a display power transition.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -86,18 +86,31 @@
+ 
+ OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
+ 
++static AppleKeyStore *gSweetAppleKeyStore = NULL;
++
+ bool
+ AppleKeyStore::start(IOService *provider)
+ {
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	gSweetAppleKeyStore = this;
+ 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
+ 	registerService();
+ 	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
+ 	return true;
+ }
+ 
++/* Tell AKSEventsRegister clients (SBFMobileKeyBag) that the screen lock state changed. */
++extern "C" void
++sweet_aks_notify_lock_state(void)
++{
++	AppleKeyStore *aks = gSweetAppleKeyStore;
++	if (aks != NULL) {
++		aks->messageClients((UInt32)1, NULL, 0);
++	}
++}
++
+ class AppleKeyStoreUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
+ 
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -43,6 +43,7 @@
+ extern "C" void sweet_bootlog_stop(void);     /* osfmk/console/video_console.c: the -v boot log stops at the first frame */
+ extern "C" void sweet_stage_mark(unsigned int bit);     /* bsd/dev/sweet_cpufreq.c: 0273 milestone+heartbeat */
+ extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
++extern "C" void sweet_aks_notify_lock_state(void);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
+ #include "../../../bsd/dev/sweet_board.h"
+@@ -676,6 +677,7 @@
+ 	}
+ 	IOLockUnlock(fLock);
+ 	IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++	sweet_aks_notify_lock_state();
+ }
+ 
+ void
