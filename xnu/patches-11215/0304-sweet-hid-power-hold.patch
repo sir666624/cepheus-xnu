@@ -1,0 +1,45 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: SweetHID power key pulse 400ms (0304)
+
+fast0390 log shows every power key press is a forced 80 ms pulse
+("key 0x30 up after 81 ms (min 80)") and no display reaction follows,
+while volume presses of the same length do wake the screen. Public
+references for iPhone HID injection note the side button has a hold
+duration gate of about 0.29 s and injectors hold consumer 0x30 for
+0.4 s. Keep the 80 ms pulse for Menu/Volume, extend only the power key
+(idx 1) to 400 ms so SpringBoard sees a full side-button press.
+---
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1750,14 +1750,16 @@
+ 		}
+ 		uint64_t start = self->fDownTime[i];
+ 		uint64_t elapsed_ns = 0;
++		/* 0304: power key (idx 1, consumer 0x30) needs a longer pulse to pass SpringBoard's side-button duration gate. */
++		uint64_t min_ns = (i == 1) ? 400000000ULL : 80000000ULL;
+ 		if (start && now >= start) {
+ 			absolutetime_to_nanoseconds(now - start, &elapsed_ns);
+ 		} else {
+-			elapsed_ns = 80000000ULL;
++			elapsed_ns = min_ns;
+ 		}
+-		if (elapsed_ns < 80000000ULL) {
++		if (elapsed_ns < min_ns) {
+ 			desired |= bit;
+-			uint64_t remain_ns = 80000000ULL - elapsed_ns;
++			uint64_t remain_ns = min_ns - elapsed_ns;
+ 			UInt32 remain_ms = (UInt32)((remain_ns + 999999ULL) / 1000000ULL);
+ 			if (remain_ms < 1) {
+ 				remain_ms = 1;
+@@ -1769,8 +1771,9 @@
+ 			self->fButtons = (UInt8)(self->fButtons & ~bit);
+ 			self->fDownTime[i] = 0;
+ 			uint64_t held_ms = elapsed_ns / 1000000ULL;
+-			IOLog("SWEET HID: key 0x%x up after %llu ms (min 80)\n",
+-			    (unsigned)usages[i], (unsigned long long)held_ms);
++			IOLog("SWEET HID: key 0x%x up after %llu ms (min %llu)\n",
++			    (unsigned)usages[i], (unsigned long long)held_ms,
++			    (unsigned long long)(min_ns / 1000000ULL));
+ 		}
+ 	}
+ 	changed = (UInt8)(previous ^ desired);
