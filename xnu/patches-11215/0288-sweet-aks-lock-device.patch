@@ -1,0 +1,37 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: AppleKeyStore answer aks_lock_device (selectors 8/32)
+
+SpringBoard retries aks_lock_device (selector 8, and its current 32) at
+the lock state machine and spins in a 23 Hz assert_hold/assert_drop/
+device_state/lock_device loop after an automatic lock because the
+stand-in answered kIOReturnUnsupported. Answer success with no outputs
+like the other bookkeeping selectors; no lock state is kept (the device
+has no passcode and stays unlocked).
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -34,6 +34,7 @@
+ 	kAKSSetSystem        = 5,
+ 	kAKSLoadBag          = 6,
+ 	kAKSGetLockState     = 7,
++	kAKSLockDevice       = 8,       /* aks_lock_device (legacy selector) */
+ 	kAKSUnlockDevice     = 9,
+ 	kAKSWrapKey          = 10,
+ 	kAKSUnwrapKey        = 11,
+@@ -41,6 +42,7 @@
+ 	kAKSLockBag          = 13,
+ 	kAKSGetSystem        = 14,
+ 	kAKSGetDeviceState   = 17,
++	kAKSLockDevice2      = 32,      /* aks_lock_device (current selector) */
+ 	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
+ 	kAKSAssertHold       = 26,
+ 	kAKSAssertDrop       = 27,
+@@ -261,6 +263,8 @@
+ 	case kAKSUnloadBag:
+ 	case kAKSSetSystem:
+ 	case kAKSUnlockDevice:
++	case kAKSLockDevice:
++	case kAKSLockDevice2:
+ 	case kAKSUnlockBag:
+ 	case kAKSLockBag:
+ 	case kAKSAssertHold:
