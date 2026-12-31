@@ -1,0 +1,107 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: power-key diagnostic user-stack sample and sel12 caller (0329)
+
+fast0401 showed the first power-key wake after boot succeeds (SpringBoard
+queries AKS sel35/17 and backboardd calls SweetFB sel12 on) while every
+later power key is read from the HID queue by backboardd but produces no
+SpringBoard query and no sel12 call; volume keys still work.  Pure
+diagnostic: (1) SweetHID kicks a new sampler thread on power key down/up
+that takes one SpringBoard+backboardd thread snapshot 150 ms later, so
+the 401 ms hold window is sampled (label SMPK ---).  (2)
+requestPowerChange logs the calling process name every time.
+---
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -33,6 +33,49 @@
+ static int sweet_sample_count = 40;
+ int sweet_sample_ports = 1;
+ 
++/* 0329: power-key diagnostic snapshot kicked from SweetHID (sweet_hid_key). */
++static volatile int sweet_sample_kick;
++static volatile int sweet_sample_tag;
++static thread_t sweet_sample_kick_waiter;
++
++void
++sweet_sample_trigger(int down)
++{
++	sweet_sample_tag = down;
++	sweet_sample_kick = 1;
++	if (sweet_sample_kick_waiter != NULL) {
++		wakeup((caddr_t)&sweet_sample_kick_waiter);
++	}
++}
++
++static void
++sweet_sample_kick_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	if (sweet_sample_names[0] == 0) {
++		if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
++			strlcpy(sweet_sample_names, "SpringBoard,backboardd", sizeof(sweet_sample_names));
++		}
++	}
++	if (sweet_sample_names[0] == '-') {
++		return;
++	}
++	sweet_sample_kick_waiter = current_thread();
++	for (;;) {
++		int tag;
++		(void)tsleep((caddr_t)&sweet_sample_kick_waiter, PZERO, "sweetkck", 0);
++		if (!sweet_sample_kick) {
++			continue;
++		}
++		tag = sweet_sample_tag;
++		sweet_sample_kick = 0;
++		/* Sample ~150 ms after the power key report, inside the 401 ms hold. */
++		(void)tsleep((caddr_t)&sweet_sample_kick_waiter, PZERO, "sweetkck", (hz * 15) / 100);
++		printf("SMPK --- power key %s
++", tag ? "down" : "up");
++		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++	}
++}
++
+ static bool
+ sweet_sample_wanted(const char *name)
+ {
+@@ -112,4 +155,7 @@
+ 	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (kernel_thread_start(sweet_sample_kick_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ }
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1551,6 +1551,7 @@
+  */
+ extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
+ extern "C" uint64_t sweet_fb_swap_total(void);  /* 0289: SweetFramebuffer.cpp */
++extern "C" void sweet_sample_trigger(int down);  /* 0329: sweet_sample.c */
+ 
+ class SweetHIDButtons : public IOHIDDevice {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+@@ -2095,6 +2096,9 @@
+ 		return;
+ 	}
+ 	gSweetButtons->key(usages[key], down != 0);
++	if (key == 0) {
++		sweet_sample_trigger(down != 0);
++	}
+ }
+ 
+ extern "C" void
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -677,7 +677,11 @@
+ 		fDirty = true;     /* on: redraw the latest frame */
+ 	}
+ 	IOLockUnlock(fLock);
+-	IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++	{
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET FB: display %s (from %s)\n", off ? "off" : "on", name);
++	}
+ 	if (off)
+ 		sweet_aks_notify_lock_state();
+ 	else
