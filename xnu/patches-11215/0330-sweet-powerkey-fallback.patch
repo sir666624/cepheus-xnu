@@ -1,0 +1,124 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: kernel power-key display fallback after 150 ms (0330)
+
+fast0402 (0329 diagnostic) showed the first power-key wake succeeds
+(backboardd calls SweetFB RequestPowerChange on) and a later press can
+still sleep the display, but after that every power key reaches backboardd
+without producing a display change or a SpringBoard query.  Add a kernel
+fallback: on power-key down, SweetHID still delivers the HID event to
+backboardd, and a short-lived kernel thread waits 150 ms; if the display
+power state is still what it was at key-down (userland did not act), the
+kernel toggles it through AppleCLCD::requestPowerChange(), so the AKS
+display-on/off hooks still run.  If userland acts later on its own,
+requestPowerChange() is idempotent and lands on the same state.  Keep
+the 0329 power-key diagnostic snapshot and logging unchanged.
+---
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -44,6 +44,7 @@
+ extern "C" void sweet_stage_mark(unsigned int bit);     /* bsd/dev/sweet_cpufreq.c: 0273 milestone+heartbeat */
+ extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
+ extern "C" void sweet_aks_notify_lock_state(void);
++extern "C" int hz;
+ extern "C" void sweet_aks_note_display_on(void);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
+@@ -133,6 +134,9 @@
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
++#include <sys/param.h>
++#include <sys/systm.h>
+ #include <sys/proc.h>
+ #include <sys/errno.h>
+ 
+@@ -308,6 +312,7 @@
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void requestPowerChange(bool off);
+ 	void togglePowerChange(void);
++	bool powerOffState(void);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
+ 	void presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+@@ -688,6 +693,60 @@
+ 		sweet_aks_note_display_on();
+ }
+ 
++bool
++AppleCLCD::powerOffState(void)
++{
++	bool off;
++	IOLockLock(fLock);
++	off = fPowerOff;
++	IOLockUnlock(fLock);
++	return off;
++}
++
++/*
++ * 0330: power-key fallback.  The power key is still delivered to backboardd
++ * through HID; after 150 ms, if the display state has not changed (the
++ * userland power-key path is stuck after the first wake), toggle it here.
++ * If userland handles the key later, its requestPowerChange() is idempotent
++ * and lands on the same state.
++ */
++static void
++sweet_fb_power_fallback_thread(void *arg, __unused wait_result_t wr)
++{
++	bool wasOff = (arg != NULL);
++	int chan;
++
++	(void)tsleep((caddr_t)&chan, PZERO, "sweetpwr", (hz * 15) / 100);
++	AppleCLCD *fb = __atomic_load_n(&sweet_fb_shot_fb, __ATOMIC_ACQUIRE);
++	if (fb == NULL) {
++		return;
++	}
++	bool nowOff = fb->powerOffState();
++	if (nowOff == wasOff) {
++		IOLog("SWEET FB: power-key fallback %s (userland did not change display)\n", wasOff ? "on" : "off");
++		fb->requestPowerChange(!wasOff);
++	} else {
++		IOLog("SWEET FB: power-key fallback skipped (display already %s)\n", nowOff ? "off" : "on");
++	}
++}
++
++extern "C" void sweet_fb_power_key_fallback(void);
++
++void
++sweet_fb_power_key_fallback(void)
++{
++	AppleCLCD *fb = __atomic_load_n(&sweet_fb_shot_fb, __ATOMIC_ACQUIRE);
++	thread_t thread;
++
++	if (fb == NULL) {
++		return;
++	}
++	bool wasOff = fb->powerOffState();
++	if (kernel_thread_start(sweet_fb_power_fallback_thread, (void *)(uintptr_t)(wasOff ? 1 : 0), &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ void
+ AppleCLCD::togglePowerChange(void)
+ {
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1552,6 +1552,7 @@
+ extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
+ extern "C" uint64_t sweet_fb_swap_total(void);  /* 0289: SweetFramebuffer.cpp */
+ extern "C" void sweet_sample_trigger(int down);  /* 0329: sweet_sample.c */
++extern "C" void sweet_fb_power_key_fallback(void);  /* 0330: SweetFramebuffer.cpp */
+ 
+ class SweetHIDButtons : public IOHIDDevice {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+@@ -2098,6 +2099,9 @@
+ 	gSweetButtons->key(usages[key], down != 0);
+ 	if (key == 0) {
+ 		sweet_sample_trigger(down != 0);
++		if (down) {
++			sweet_fb_power_key_fallback();
++		}
+ 	}
+ }
+ 
