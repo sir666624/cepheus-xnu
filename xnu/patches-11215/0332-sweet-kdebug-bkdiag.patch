@@ -1,0 +1,31 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: 0332 kdebug probe for BackBoard button signpost (0x2b8a03xx)
+
+Power key only works on the first press after boot.  SweetHID delivers the
+report and backboardd consumes it (HIDQ head advances), but SpringBoard
+never touches AKS and the display never changes.  backboardd's
+BKButtonHIDEventProcessor emits kdebug 0x2b8a0322 when it posts a button
+event (BKHIDKeyboardSignpostEventProcessor emits 0x2b8a0321).  Add a
+temporary probe in kdebug_trace64() (covers SYS_kdebug_trace and
+SYS_kdebug_trace64) that logs every 0x2b8a03xx signpost with pid/tid/args
+before the kdebug_enable early return, so serial output shows whether
+backboardd actually posts the button event on the failing presses.
+---
+diff --git a/bsd/kern/kdebug.c b/bsd/kern/kdebug.c
+--- a/bsd/kern/kdebug.c
++++ b/bsd/kern/kdebug.c
+@@ -1010,6 +1010,14 @@
+ kdebug_trace64(__unused struct proc *p, struct kdebug_trace64_args *uap,
+     __unused int32_t *retval)
+ {
++	/* 0332: temporary BackBoard button signpost probe (remove after diagnosis) */
++	if ((uap->code & 0xffffff00u) == 0x2b8a0300u) {
++		printf("SWEET KDBG: pid %d tid %llu code 0x%x a1 0x%llx a2 0x%llx a3 0x%llx a4 0x%llx ke %u\n",
++		    proc_pid(p), (unsigned long long)thread_tid(current_thread()),
++		    uap->code, (unsigned long long)uap->arg1,
++		    (unsigned long long)uap->arg2, (unsigned long long)uap->arg3,
++		    (unsigned long long)uap->arg4, kdebug_enable);
++	}
+ 	if (__probable(kdebug_enable == 0)) {
+ 		return 0;
+ 	}
