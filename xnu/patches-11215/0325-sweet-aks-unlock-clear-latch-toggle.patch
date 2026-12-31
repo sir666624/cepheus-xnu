@@ -1,0 +1,19 @@
+From: cepheus bring-up
+Subject: [PATCH] 0325 sweet: clear AKS lock latch on power-key display wake too
+
+0324 cleared the AKS screen-lock latch only in requestPowerChange (backboardd
+selector 12).  The power-key wake goes through togglePowerChange, so the latch
+stayed set.  Call sweet_aks_note_display_on() on the on branch of
+togglePowerChange as well; sel8/32, sel9 and 0307 display-off notify unchanged.
+---
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -699,6 +699,8 @@
+ 	fDirty = true;     /* on: redraw the latest frame */
+ 	IOLockUnlock(fLock);
+ 	IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++	if (!off)
++		sweet_aks_note_display_on();
+ }
+ 
+ extern "C" void sweet_fb_power_key_toggle(void);
