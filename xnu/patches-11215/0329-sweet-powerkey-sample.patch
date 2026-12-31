@@ -12,9 +12,9 @@ requestPowerChange logs the calling process name every time.
 ---
 --- a/bsd/dev/sweet_sample.c
 +++ b/bsd/dev/sweet_sample.c
-@@ -33,6 +33,49 @@
- static int sweet_sample_count = 40;
- int sweet_sample_ports = 1;
+@@ -67,6 +67,49 @@
+ 	return PROC_RETURNED;
+ }
  
 +/* 0329: power-key diagnostic snapshot kicked from SweetHID (sweet_hid_key). */
 +static volatile int sweet_sample_kick;
@@ -53,14 +53,14 @@ requestPowerChange logs the calling process name every time.
 +		sweet_sample_kick = 0;
 +		/* Sample ~150 ms after the power key report, inside the 401 ms hold. */
 +		(void)tsleep((caddr_t)&sweet_sample_kick_waiter, PZERO, "sweetkck", (hz * 15) / 100);
-+		printf("SMPK --- power key %s
-+", tag ? "down" : "up");
++		printf("SMPK --- power key %s\n", tag ? "down" : "up");
 +		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
 +	}
 +}
 +
- static bool
- sweet_sample_wanted(const char *name)
++
+ static void
+ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
  {
 @@ -112,4 +155,7 @@
  	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
