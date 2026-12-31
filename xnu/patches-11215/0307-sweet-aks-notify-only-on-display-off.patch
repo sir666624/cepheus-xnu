@@ -1,0 +1,22 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: AppleKeyStore notify lock-state only on display off
+
+0302/0303 send kAppleKeyStoreLockStateChangeMessage on every display power
+transition (both on and off).  Sending "lock state changed" on wake/display-on
+is spurious (the device is still locked until unlock) and may confuse
+SBFMobileKeyBag / SpringBoard lock-state tracking.  The original sel35/17
+spin happened after auto-lock (display off), so only the off transition
+needs the notification.  Keep the notification and payload unchanged.
+---
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -676,7 +676,8 @@
+ 	}
+ 	IOLockUnlock(fLock);
+ 	IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+-	sweet_aks_notify_lock_state();
++	if (off)
++		sweet_aks_notify_lock_state();
+ }
+ 
+ void
