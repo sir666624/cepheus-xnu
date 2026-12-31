@@ -1021,6 +1021,59 @@ touch_thread(void *arg, wait_result_t result)
 			    chip0_id, fw_ver);
 		}
 	}
+	/* 0334: the FTS IC occasionally stays silent (probe err=6 with only ~5
+	 * bitbang events instead of ~58) well past the initial ~2 s window after
+	 * VDDIO/RESET.  Instead of giving up, power-cycle and re-probe for up to
+	 * ~60 s; each round that ACKs reruns the fts_init() reset + sysinfo
+	 * sequence before the active-scan setup below. */
+	for (unsigned round = 0; round < 10 && !fts && !st.dead; round++) {
+		touch_wait(5000);
+		touch_gpio(TOUCH_PIN_VDDIO, 0, 0, 0, true, false);
+		touch_gpio(TOUCH_PIN_RESET, 0, 3, 3, true, false);
+		touch_wait(50);
+		touch_gpio(TOUCH_PIN_VDDIO, 0, 0, 0, true, true);
+		touch_gpio(TOUCH_PIN_RESET, 0, 3, 3, true, true);
+		touch_wait(300);
+		printf("SWEET TOUCH (cepheus): retry round %u powered RESET\n", round);
+		id[0] = id[1] = 0;
+		touch_bb_event_count = 0;
+		pt0 = mach_absolute_time();
+		ce = fts_read_hw(FTS_ADDR_DCHIP_ID, id, sizeof(id));
+		pt1 = mach_absolute_time();
+		printf("SWEET TOUCH (cepheus): probe-round%u 0x%02x err=%d chip-id=%02x:%02x irq=%#x ticks=%llu\n",
+		    round, TOUCH_I2C_ADDR, ce, id[0], id[1], st.irq_status,
+		    (unsigned long long)(pt1 - pt0));
+		if (ce) {
+			continue;
+		}
+		int e = fts_write_hw(FTS_ADDR_SYSTEM_RESET, FTS_SYSTEM_RESET_VALUE);
+		printf("SWEET TOUCH (cepheus): retry round %u reset write err=%d\n", round, e);
+		int ready = 0;
+		uint8_t ev[FTS_FIFO_EVENT_SIZE];
+		unsigned polls = 0;
+		if (!e) {
+			for (; polls < 50; ++polls) {
+				memset(ev, 0, sizeof(ev));
+				int re = fts_read_cmd(FTS_CMD_READ_ALL_EVENTS, ev, sizeof(ev));
+				if (re) { break; }
+				if (ev[0] == FTS_EVT_CONTROLLER_READY) { ready = 1; break; }
+				touch_wait(10);
+			}
+		}
+		touch_wait(20);
+		uint8_t si[FTS_SYSINFO_SIZE];
+		memset(si, 0, sizeof(si));
+		e = fts_read_fb(0, si, sizeof(si));
+		unsigned chip0_id = fts_le16(si + 10);
+		printf("SWEET TOUCH (cepheus): retry round %u sysinfo err=%d hdr=%02x %02x chip0=%04x ready=%d\n",
+		    round, e, si[0], si[1], chip0_id, ready);
+		if (!e && si[0] == FTS_HEADER_SIGNATURE && si[1] == FTS_LOAD_SYS_INFO &&
+		    chip0_id != 0) {
+			fts = true;
+			printf("SWEET TOUCH (cepheus): retry round %u sysinfo valid chip-id=%04x\n",
+			    round, chip0_id);
+		}
+	}
 	if (st.dead || !fts) {
 		printf("SWEET TOUCH (cepheus): no supported IC (fts=%d dead=%d); stopping\n",
 		    fts, st.dead);
