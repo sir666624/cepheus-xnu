@@ -1,0 +1,71 @@
+From: cepheus bring-up
+Subject: [PATCH] 0324 sweet: clear AKS screen-lock latch on display wake (sls=3)
+
+0308 keeps the sel8/32 latch until sel9, but iOS 18 unlock-to-home does not
+call sel9, so sel17/35 reported sls=1 for the whole desktop session.  Track
+display-off in the AKS notify path and clear the latch on the next display-on
+wake, so the unlocked desktop and its auto-off get sls=3.  sel8/32 still set
+the latch, sel9 still clears it, and 0307 still sends lock-state only on off.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -75,8 +75,10 @@
+ #define SWEET_AKS_LOCK_DISABLED 0x3u
+ #define SWEET_AKS_LOCK_LOCKED   0x1u
+ 
+-/* Set by aks_lock_device (selectors 8/32), cleared by aks_unlock_device (selector 9). */
++/* Set by aks_lock_device (selectors 8/32), cleared by aks_unlock_device (selector 9)
++ * or by a display-on wake after an off transition (sweet_aks_note_display_on). */
+ static bool sweet_aks_device_locked = false;
++static bool sweet_aks_display_was_off = false;
+ 
+ class AppleKeyStore : public IOService {
+ 	OSDeclareDefaultStructors(AppleKeyStore);
+@@ -110,6 +112,7 @@
+ sweet_aks_notify_lock_state(void)
+ {
+ 	AppleKeyStore *aks = gSweetAppleKeyStore;
++	sweet_aks_display_was_off = true;
+ 	if (aks != NULL) {
+ 		int32_t handle = -3; /* kDeviceHandle, as AppleSEPKeyStore announces */
+ 		IOReturn rc = aks->messageClients(SWEET_AKS_LOCK_STATE_CHANGED_MSG,
+@@ -119,6 +122,20 @@
+ 	}
+ }
+ 
++/* Called on a display-on wake: after an off transition the screen is waking
++ * to unlock, so clear the sel8/32 latch and report sls=3. */
++extern "C" void
++sweet_aks_note_display_on(void)
++{
++	if (sweet_aks_display_was_off) {
++		sweet_aks_display_was_off = false;
++		if (sweet_aks_device_locked) {
++			sweet_aks_device_locked = false;
++			IOLog("SWEET AKS: wake clears lock latch (sls=3)\n");
++		}
++	}
++}
++
+ class AppleKeyStoreUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
+ 
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -44,6 +44,7 @@
+ extern "C" void sweet_stage_mark(unsigned int bit);     /* bsd/dev/sweet_cpufreq.c: 0273 milestone+heartbeat */
+ extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
+ extern "C" void sweet_aks_notify_lock_state(void);
++extern "C" void sweet_aks_note_display_on(void);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
+ #include "../../../bsd/dev/sweet_board.h"
+@@ -679,6 +680,8 @@
+ 	IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 	if (off)
+ 		sweet_aks_notify_lock_state();
++	else
++		sweet_aks_note_display_on();
+ }
+ 
+ void
