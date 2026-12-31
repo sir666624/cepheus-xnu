@@ -1,0 +1,36 @@
+From: cepheus bring-up
+Subject: [PATCH] 0328 sweet: latch AKS lock on display-off auto-lock
+
+The system never calls AKS sel8/32 when iOS auto-locks the unlocked desktop
+on display-off.  0327 kept the latch true at boot and cleared it only via
+selector 9, so after the first unlock the next auto-off still reported
+sls=3 and the following power-key wake failed.  Latch locked again in
+sweet_aks_notify_lock_state (the display-off notification path) so the off
+screen reports sls=1 until aks_unlock_device (selector 9) clears it again.
+sel8/32 still set the latch and sel9 still clears it.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -75,9 +75,9 @@
+ #define SWEET_AKS_LOCK_DISABLED 0x3u
+ #define SWEET_AKS_LOCK_LOCKED   0x1u
+ 
+-/* Start latched so sel17/35 report locked (sls=1) for the whole session; only
+- * aks_unlock_device (selector 9) clears it.  sweet_aks_note_display_on just
+- * resets the off-transition flag.  sel8/32 still set the latch. */
++/* Latched (sls=1) at boot and again on display-off (sweet_aks_notify_lock_state,
++ * the auto-lock path); only aks_unlock_device (selector 9) clears it.  sel8/32
++ * still set the latch. */
+ static bool sweet_aks_device_locked = true;
+ static bool sweet_aks_display_was_off = false;
+ 
+@@ -114,6 +114,9 @@
+ {
+ 	AppleKeyStore *aks = gSweetAppleKeyStore;
+ 	sweet_aks_display_was_off = true;
++	/* The system never calls AKS sel8/32 on auto-lock; latch locked here so
++	 * the off screen reports sls=1 until aks_unlock_device (selector 9). */
++	sweet_aks_device_locked = true;
+ 	if (aks != NULL) {
+ 		int32_t handle = -3; /* kDeviceHandle, as AppleSEPKeyStore announces */
+ 		IOReturn rc = aks->messageClients(SWEET_AKS_LOCK_STATE_CHANGED_MSG,
