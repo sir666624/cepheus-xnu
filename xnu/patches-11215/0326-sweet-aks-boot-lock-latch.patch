@@ -1,0 +1,25 @@
+From: cepheus bring-up
+Subject: [PATCH] 0326 sweet: start AKS lock latch true so wake clear yields sls 1->3
+
+The system never calls AKS sel8/32, so the 0308/0324 latch stays false and
+sls is always 3.  Start the latch true so sel17/35 report locked (sls=1) at
+boot; 0324/0325 clear it on the first display-on wake after an off
+transition so the unlocked desktop and its auto-off get sls=3.  sel8/32 still
+set the latch, sel9 still clears it, and 0307 still notifies only on off.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -75,9 +75,10 @@
+ #define SWEET_AKS_LOCK_DISABLED 0x3u
+ #define SWEET_AKS_LOCK_LOCKED   0x1u
+ 
+-/* Set by aks_lock_device (selectors 8/32), cleared by aks_unlock_device (selector 9)
+- * or by a display-on wake after an off transition (sweet_aks_note_display_on). */
+-static bool sweet_aks_device_locked = false;
++/* Start latched so sel17/35 report locked (sls=1) until the first display-on wake
++ * after an off transition clears it (sweet_aks_note_display_on, sls=3).  sel8/32
++ * still set the latch and sel9 still clears it. */
++static bool sweet_aks_device_locked = true;
+ static bool sweet_aks_display_was_off = false;
+ 
+ class AppleKeyStore : public IOService {
