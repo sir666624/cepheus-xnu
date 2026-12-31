@@ -1,0 +1,39 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: drop report ID byte from consumer-control SweetHID (0306)
+
+fast0393 (0305) log: descriptor now primary=12/1 report2=0xf and the
+driver parses 4 consumer elements, but every key report arrives at
+IOHIDEventDriver as report id=0 (IOHIDDevice uses data[0] only when
+fReportCount > 1) so elements tagged reportID 2 never match and no key
+event is dispatched ("IOHIDEventDriver key" never logged; power key dead).
+Remove the report ID byte: descriptor has a single unnumbered report,
+mask collection accepts reportID 0, and the report is one byte {desired}.
+---
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -924,7 +924,7 @@
+ 					}
+ 					fElements->setObject(element);
+ 					element->release();
+-					if (reportID == 2 && usagePage == kHIDPage_Consumer) {
++					if (reportID == 0 && usagePage == kHIDPage_Consumer) {
+ 						switch (usage) {
+ 						case kHIDUsage_Csmr_Menu: report2Mask |= 1; break;
+ 						case kHIDUsage_Csmr_Power: report2Mask |= 2; break;
+@@ -1628,7 +1628,6 @@
+ 	 * so iOS routes Power/Volume to the system button handlers (SpringBoard). */
+ 	static const unsigned char reportDescriptor[] = {
+ 	    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
+-	    0x85, 0x02,
+ 	    0x09, 0x40, 0x09, 0x30, 0x09, 0xe9, 0x09, 0xea,
+ 	    0x15, 0x00, 0x25, 0x01,
+ 	    0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
+@@ -1799,7 +1798,7 @@
+ 	if (!changed || !self->fReadyForInputReports) {
+ 		return;
+ 	}
+-	UInt8 report[2] = { 2, desired };
++	UInt8 report[1] = { desired };
+ 	IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report,
+ 	    sizeof(report), kIODirectionOut);
+ 	if (!buffer) {
