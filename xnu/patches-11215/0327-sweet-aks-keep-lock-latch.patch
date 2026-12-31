@@ -1,0 +1,47 @@
+From: cepheus bring-up
+Subject: [PATCH] 0327 sweet: keep AKS lock latch true across display-on wake
+
+0326 starts the latch true but 0324/0325 clear it on the first display-on
+wake after an off transition, so the unlocked desktop and its auto-off drop
+to sls=3.  Make sweet_aks_note_display_on only reset the off-transition flag
+and leave the latch true (sls=1) until aks_unlock_device (selector 9).
+sel8/32 still set the latch and 0307 still notifies only on display-off.
+---
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -75,9 +75,9 @@
+ #define SWEET_AKS_LOCK_DISABLED 0x3u
+ #define SWEET_AKS_LOCK_LOCKED   0x1u
+ 
+-/* Start latched so sel17/35 report locked (sls=1) until the first display-on wake
+- * after an off transition clears it (sweet_aks_note_display_on, sls=3).  sel8/32
+- * still set the latch and sel9 still clears it. */
++/* Start latched so sel17/35 report locked (sls=1) for the whole session; only
++ * aks_unlock_device (selector 9) clears it.  sweet_aks_note_display_on just
++ * resets the off-transition flag.  sel8/32 still set the latch. */
+ static bool sweet_aks_device_locked = true;
+ static bool sweet_aks_display_was_off = false;
+ 
+@@ -123,18 +123,13 @@
+ 	}
+ }
+ 
+-/* Called on a display-on wake: after an off transition the screen is waking
+- * to unlock, so clear the sel8/32 latch and report sls=3. */
++/* Called on a display-on wake: after an off transition, reset only the
++ * transition flag.  The lock latch is left as-is (sls=1) so the autolocked
++ * desktop keeps reporting locked until selector 9. */
+ extern "C" void
+ sweet_aks_note_display_on(void)
+ {
+-	if (sweet_aks_display_was_off) {
+-		sweet_aks_display_was_off = false;
+-		if (sweet_aks_device_locked) {
+-			sweet_aks_device_locked = false;
+-			IOLog("SWEET AKS: wake clears lock latch (sls=3)\n");
+-		}
+-	}
++	sweet_aks_display_was_off = false;
+ }
+ 
+ class AppleKeyStoreUserClient : public IOUserClient {
