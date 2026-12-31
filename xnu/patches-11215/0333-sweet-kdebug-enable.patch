@@ -19,11 +19,10 @@ prints SWEET KDBG for 0x2b8a03xx (backboardd button post 0x2b8a0322).
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -45,5 +45,7 @@
+@@ -45,5 +45,6 @@
  extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
  extern "C" void sweet_aks_notify_lock_state(void);
  extern "C" void sweet_aks_note_display_on(void);
-+extern "C" void kdebug_trace_start(unsigned int n_events, const char *filter_desc, int opts);  /* 0333: kdebug.c */
 +static int sweet_kdebug_started;  /* 0333: start kdebug tracing once, at the first display power request */
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
@@ -33,7 +32,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  {
 +	if (!sweet_kdebug_started) {
 +		sweet_kdebug_started = 1;
-+		kdebug_trace_start(4096, NULL, 0);
++		kdebug_trace_start(4096, NULL, (enum kdebug_opts)0);
 +	}
  	IOLockLock(fLock);
  	if (off != fPowerOff) {
