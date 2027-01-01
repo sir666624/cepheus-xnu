@@ -7,14 +7,13 @@ response, while volume keys still reach SpringBoard.  Add a separate
 Keyboard-page Power collection (usage 0x66) that shares the same input
 report (now 2 bytes, bit 4), switchable with boot-arg sweetpowerkb=1 so the
 side button can be routed through the keyboard path as a single-variable
-experiment.  Default off: descriptor still parses, report stays all-zero on
-the keyboard bits and behavior is unchanged.
+experiment.  Default off: behavior is unchanged.
 ---
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 339274b..d8dedf1 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
-@@ -1550,6 +1550,8 @@
-  */
- extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
+@@ -1553,6 +1553,8 @@ extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
  extern "C" uint64_t sweet_fb_swap_total(void);  /* 0289: SweetFramebuffer.cpp */
  extern "C" void sweet_sample_trigger(int down);  /* 0329: sweet_sample.c */
  
@@ -22,7 +21,8 @@ the keyboard bits and behavior is unchanged.
 +
  class SweetHIDButtons : public IOHIDDevice {
  	OSDeclareDefaultStructors(SweetHIDButtons);
-@@ -1569,11 +1571,12 @@
+ public:
+@@ -1570,10 +1572,11 @@ private:
  	UInt32 fSwipeStep;
  	UInt32 fTapIndex;
  	UInt32 fTapDown;
@@ -36,8 +36,8 @@ the keyboard bits and behavior is unchanged.
 +	UInt32 fPowerKb;
  };
  OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDDevice);
-@@ -1631,7 +1634,15 @@
- 	    0x15, 0x00, 0x25, 0x01,
+ 
+@@ -1634,6 +1637,13 @@ SweetHIDButtons::newReportDescriptor(OSData **descriptor)
  	    0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
  	    0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
  	    0xc0,
@@ -51,10 +51,7 @@ the keyboard bits and behavior is unchanged.
  	};
  	if (!descriptor) {
  		return false;
-@@ -1661,11 +1672,12 @@
- 	fSwipeStep = 0;
- 	fTapIndex = 0;
- 	fTapDown = 0;
+@@ -1661,7 +1671,8 @@ SweetHIDButtons::start(IOService *provider)
  	fButtons = 0;
  	fReportTimer = NULL;
  	fReported = 0;
@@ -63,10 +60,8 @@ the keyboard bits and behavior is unchanged.
 +	for (int i = 0; i < 5; i++) {
  		fDownTime[i] = 0;
  	}
-@@ -1680,6 +1694,9 @@
- 		PE_parse_boot_argn("sweethidmode", &fTestMode, sizeof(fTestMode));
- 		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
- 		if (fTest && workLoop->addEventSource(fTest) == kIOReturnSuccess) {
+ 	IOWorkLoop *workLoop = getWorkLoop();
+@@ -1686,6 +1697,9 @@ SweetHIDButtons::start(IOService *provider)
  			fTest->setTimeoutMS(fTestSecs * 1000);
  		}
  	}
@@ -76,8 +71,7 @@ the keyboard bits and behavior is unchanged.
  	gSweetButtons = this;
  	IOLog("SWEET HID: buttons registered (test every %u s mode %u)\n", fTestSecs, fTestMode);
  	return true;
-@@ -1697,9 +1712,11 @@
- 	int idx;
+@@ -1698,9 +1712,10 @@ SweetHIDButtons::key(UInt32 usage, bool down)
  
  	switch (usage) {
  	case kHIDUsage_Csmr_Menu:            idx = 0; break;
@@ -89,7 +83,7 @@ the keyboard bits and behavior is unchanged.
  	default:
  		IOLog("SWEET HID: key 0x%x %s unsupported\n", (unsigned)usage, down ? "down" : "up");
  		return;
-@@ -1714,8 +1731,8 @@
+@@ -1714,10 +1729,10 @@ SweetHIDButtons::key(UInt32 usage, bool down)
  	if (!down) {
  		return;
  	}
@@ -101,8 +95,8 @@ the keyboard bits and behavior is unchanged.
 +	fButtons = (UInt16)(fButtons | bit);
  	fDownTime[idx] = now;
  	IOLockUnlock(fLock);
-@@ -1730,10 +1749,11 @@
- void
+ 	if (fReportTimer) {
+@@ -1729,14 +1744,15 @@ void
  SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	SweetHIDButtons *self = (SweetHIDButtons *)owner;
@@ -120,7 +114,10 @@ the keyboard bits and behavior is unchanged.
 +	UInt16 desired = 0;
 +	UInt16 changed;
  	UInt32 waitMs = 0;
-@@ -1745,7 +1765,7 @@
+ 
+ 	if (!self || !self->fLock) {
+@@ -1744,8 +1760,8 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
  	IOLockLock(self->fLock);
  	previous = self->fReported;
 -	for (int i = 0; i < 4; i++) {
@@ -130,13 +127,17 @@ the keyboard bits and behavior is unchanged.
  		if (!(self->fButtons & bit)) {
  			continue;
  		}
-@@ -1767,7 +1789,7 @@
+@@ -1767,16 +1783,16 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
+ 				waitMs = remain_ms;
+ 			}
  		} else {
 -			self->fButtons = (UInt8)(self->fButtons & ~bit);
 +			self->fButtons = (UInt16)(self->fButtons & ~bit);
  			self->fDownTime[i] = 0;
  			uint64_t held_ms = elapsed_ns / 1000000ULL;
-@@ -1776,7 +1796,7 @@
+ 			IOLog("SWEET HID: key 0x%x up after %llu ms (min 80)\n",
+ 			    (unsigned)usages[i], (unsigned long long)held_ms);
+ 		}
  	}
 -	changed = (UInt8)(previous ^ desired);
 -	for (int i = 0; i < 4 && changed; i++) {
@@ -147,7 +148,7 @@ the keyboard bits and behavior is unchanged.
  		if (!(changed & bit)) {
  			continue;
  		}
-@@ -1799,8 +1819,8 @@
+@@ -1799,7 +1815,7 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
  	if (!changed || !self->fReadyForInputReports) {
  		return;
  	}
@@ -155,3 +156,4 @@ the keyboard bits and behavior is unchanged.
 +	UInt8 report[2] = { (UInt8)(desired & 0xffu), (UInt8)((desired >> 8) & 0xffu) };
  	IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report,
  	    sizeof(report), kIODirectionOut);
+ 	if (!buffer) {
