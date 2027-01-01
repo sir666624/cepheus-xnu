@@ -1,0 +1,106 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: power-key diagnostic log SpringBoard sender user stack for sb sends (0339)
+
+0414 showed that on the failed second power key press SpringBoard receives the
+HID message and does its own self sends (0x0/0x4e) just like the successful
+first press, but sends nothing to backboardd (no wake request); the four
+samples of the SpringBoard main thread saw only the idle mach_msg trap.
+To tell whether SBLockHardwareButton buttonDown:/consumeInitialPressDown runs
+at all on that press, and which user code path issues each SpringBoard send,
+this logs the sending thread's user pc/lr/fp/sp and frame-pointer backtrace
+(tid included) for up to 120 SpringBoard sends in each power-key (key 0)
+window: line "SWEET IPC: sb stk id=0x.. tid .. pc .. lr .. fp .. sp .. bt x10".
+Pure diagnostic, no behavior change; volume windows unchanged.
+---
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -24,10 +24,13 @@
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+ #include <mach/message.h>
++#include <mach/thread_status.h>
+ #include <pexpert/pexpert.h>
+ 
+ /* 0337: ipc_port.h is not on the bsd include path; declare the one symbol used */
+ extern pid_t ipc_port_get_receiver_task(ipc_port_t port, uintptr_t *task);
++/* 0339: user frame-pointer chain of the sending thread (osfmk/arm/thread.h) */
++extern arm_saved_state_t *get_user_regs(thread_t);
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
+@@ -89,6 +92,8 @@
+  * the first press) or sends nothing after the first press.
+  */
+ static volatile uint64_t sweet_ipc_trace_until;   /* AbsoluteTime deadline, 0 = off */
++static volatile int sweet_sb_stk_left;            /* 0339: SpringBoard backtraces left to log */
++#define SWEET_SB_STK_MAX 120
+ 
+ void
+ sweet_ipc_trace_arm(int key, int down, unsigned int ms)
+@@ -100,6 +105,8 @@
+ 	}
+ 	nanoseconds_to_deadline((uint64_t)ms * 1000000ULL, &deadline);
+ 	sweet_ipc_trace_until = deadline;
++	/* 0339: only the power key logs SpringBoard send stacks */
++	sweet_sb_stk_left = (key == 0) ? SWEET_SB_STK_MAX : 0;
+ 	printf("SWEET IPC: window open key=%d for %u ms\n", key, ms);
+ }
+ 
+@@ -118,6 +125,45 @@
+ 	return 1;
+ }
+ 
++/* 0339: log the user frame-pointer chain (and tid) of the SpringBoard thread
++ * that is sending a message during a power-key window, to see which user code
++ * path (HID event delivery, gesture recognizer, SBLockHardwareButton buttonDown:
++ * or wake request) is running when SpringBoard does or does not answer. */
++static void
++sweet_ipc_log_sb_stack(unsigned int id)
++{
++	arm_saved_state_t *ss;
++	arm_saved_state64_t *st;
++	uint64_t fp, bt[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++	unsigned int n = 0;
++
++	ss = get_user_regs(current_thread());
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	st = saved_state64(ss);
++	fp = st->fp;
++	while (n < 10 && fp >= 0x100000000ULL && fp < 0x10000000000ULL && (fp & 7) == 0) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		bt[n++] = frame[1] & 0x0000ffffffffffffULL;
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("SWEET IPC: sb stk id=0x%x tid %llu pc %llx lr %llx fp %llx sp %llx bt %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
++	    id, (unsigned long long)thread_tid(current_thread()),
++	    (unsigned long long)st->pc, (unsigned long long)st->lr,
++	    (unsigned long long)st->fp, (unsigned long long)st->sp,
++	    (unsigned long long)bt[0], (unsigned long long)bt[1], (unsigned long long)bt[2],
++	    (unsigned long long)bt[3], (unsigned long long)bt[4], (unsigned long long)bt[5],
++	    (unsigned long long)bt[6], (unsigned long long)bt[7], (unsigned long long)bt[8],
++	    (unsigned long long)bt[9]);
++}
++
+ void
+ sweet_ipc_trace_send(mach_msg_header_t *hdr)
+ {
+@@ -140,6 +186,10 @@
+ 	}
+ 	printf("SWEET IPC: %s -> %d %s id=0x%x sz=%u bits=0x%x\n", tag, pid, peer,
+ 	    (unsigned)hdr->msgh_id, (unsigned)hdr->msgh_size, (unsigned)hdr->msgh_bits);
++	if (tag[0] == 's' && sweet_sb_stk_left > 0) {
++		sweet_sb_stk_left--;
++		sweet_ipc_log_sb_stack((unsigned)hdr->msgh_id);
++	}
+ }
+ 
+ void
