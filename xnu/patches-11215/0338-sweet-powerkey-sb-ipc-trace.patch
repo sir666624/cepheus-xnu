@@ -1,0 +1,58 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: power-key diagnostic trace SpringBoard mach sends too (0338)
+
+0413 showed that on the failed second power key press backboardd still
+delivers the HID event (0x10000000 sz 300/268) to SpringBoard and notifies
+powerd, but backboardd sends none of the extra messages seen on the
+successful first press: SpringBoard replies 0x9dd0/0x9dd1/0x9ddc (ids
+0x9d6c/0x9d6d/0x9d78 + 100) and 0x20000000/0x30000000 notifications.
+Pure diagnostic, no behavior change: extend the 0337 key-press mach send
+trace to also log messages sent by SpringBoard (tag sb) in the same
+window, so we can tell whether SpringBoard never issues the request after
+the first press (no sb sends at all) or issues it and backboardd fails to
+answer.
+---
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -82,9 +82,11 @@
+  * 0337: backboardd mach sends around hardware key presses.  sweet_hid_key()
+  * opens a short window on every hardware key down; while it is open,
+  * mach_msg_trap_send() calls sweet_ipc_trace_send() for each message, which
+- * logs the sends made by backboardd (destination pid/name, msgh_id, size,
+- * bits).  This shows whether backboardd still posts the power-key event to
+- * SpringBoard after the first press (volume keys are the positive control).
++ * logs the sends made by backboardd (tag bbd) and SpringBoard (tag sb)
++ * (destination pid/name, msgh_id, size, bits).  0338 adds SpringBoard so we
++ * can see whether SpringBoard answers the power-key HID event with its own
++ * requests (e.g. the 0x9d6c/0x9d6d/0x9d78 calls whose replies showed up on
++ * the first press) or sends nothing after the first press.
+  */
+ static volatile uint64_t sweet_ipc_trace_until;   /* AbsoluteTime deadline, 0 = off */
+ 
+@@ -120,10 +122,15 @@
+ sweet_ipc_trace_send(mach_msg_header_t *hdr)
+ {
+ 	char name[32], peer[32];
++	const char *tag;
+ 	pid_t pid;
+ 
+ 	proc_selfname(name, sizeof(name));
+-	if (strcmp(name, "backboardd") != 0) {
++	if (strcmp(name, "backboardd") == 0) {
++		tag = "bbd";
++	} else if (strcmp(name, "SpringBoard") == 0) {
++		tag = "sb";   /* 0338 */
++	} else {
+ 		return;
+ 	}
+ 	pid = ipc_port_get_receiver_task(hdr->msgh_remote_port, NULL);
+@@ -131,7 +138,7 @@
+ 	if (pid > 0) {
+ 		proc_name(pid, peer, sizeof(peer));
+ 	}
+-	printf("SWEET IPC: bbd -> %d %s id=0x%x sz=%u bits=0x%x\n", pid, peer,
++	printf("SWEET IPC: %s -> %d %s id=0x%x sz=%u bits=0x%x\n", tag, pid, peer,
+ 	    (unsigned)hdr->msgh_id, (unsigned)hdr->msgh_size, (unsigned)hdr->msgh_bits);
+ }
+ 
