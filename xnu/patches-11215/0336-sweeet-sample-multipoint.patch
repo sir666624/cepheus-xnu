@@ -1,0 +1,40 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: power-key diagnostic samples at 0/10/30/80/150 ms (0336)
+
+The single 150 ms SMPK sample always landed after the 80 ms key pulse
+finished, so backboardd/SpringBoard stacks were always idle. Sample at
+0/10/30/80/150 ms to catch the processing instant and any stuck HID
+plugin chain (0345-era IOHIDKeyboardFilter/AttentionAwareness evidence).
+Pure printf diagnostics, no behavior change.
+---
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index de6db68..c17bd4a 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -102,10 +102,23 @@ sweet_sample_kick_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		tag = sweet_sample_tag;
+ 		sweet_sample_kick = 0;
+-		/* Sample ~150 ms after the power key report, inside the 401 ms hold. */
+-		(void)tsleep((caddr_t)&sweet_sample_kick_waiter, PZERO, "sweetkck", (hz * 15) / 100);
+-		printf("SMPK --- power key %s\n", tag ? "down" : "up");
++		/* 0336: sample at 0/10/30/80/150 ms after the key report. The first
++		 * point runs immediately (0331 keys are an 80 ms pulse, so the old
++		 * single 150 ms point always landed after processing finished); the
++		 * later points catch a stuck HID plugin chain (0345-era Attention
++		 * Awareness). tsleep ticks are hz/1000 per ms, min 1 tick. */
++		static const int delays_ms[] = { 10, 30, 80, 150 };
++		printf("SMPK --- power key %s +0ms\n", tag ? "down" : "up");
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++		for (unsigned di = 0; di < sizeof(delays_ms) / sizeof(delays_ms[0]); di++) {
++			int ticks = (delays_ms[di] * hz) / 1000;
++			if (ticks < 1) {
++				ticks = 1;
++			}
++			(void)tsleep((caddr_t)&sweet_sample_kick_waiter, PZERO, "sweetkck", ticks);
++			printf("SMPK --- power key %s +%dms\n", tag ? "down" : "up", delays_ms[di]);
++			proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++		}
+ 	}
+ }
+ 
