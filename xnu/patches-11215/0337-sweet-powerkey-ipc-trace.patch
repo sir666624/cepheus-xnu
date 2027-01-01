@@ -16,18 +16,22 @@ Pure diagnostic, no behavior change:
 diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
 --- a/bsd/dev/sweet_sample.c
 +++ b/bsd/dev/sweet_sample.c
-@@ -21,6 +21,10 @@
+@@ -21,8 +21,14 @@
  #include <sys/proc_internal.h>
  #include <kern/task.h>
  #include <kern/thread.h>
 +#include <kern/clock.h>
 +#include <mach/mach_time.h>
 +#include <mach/message.h>
-+#include <ipc/ipc_port.h>
  #include <pexpert/pexpert.h>
  
++/* 0337: ipc_port.h is not on the bsd include path; declare the one symbol used */
++extern pid_t ipc_port_get_receiver_task(ipc_port_t port, uintptr_t *task);
++
  extern task_t proc_task(proc_t);
-@@ -72,6 +76,63 @@
+ extern int hz;
+ extern void sweet_sample_start(void);
+@@ -72,6 +78,63 @@
  static volatile int sweet_sample_tag;
  static thread_t sweet_sample_kick_waiter;
  
