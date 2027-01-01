@@ -10,7 +10,7 @@ side button can be routed through the keyboard path as a single-variable
 experiment.  Default off: behavior is unchanged.
 ---
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
-index 339274b..d8dedf1 100644
+index 339274b..f105d46 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
 @@ -1553,6 +1553,8 @@ extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
@@ -37,13 +37,17 @@ index 339274b..d8dedf1 100644
  };
  OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDDevice);
  
-@@ -1634,6 +1637,13 @@ SweetHIDButtons::newReportDescriptor(OSData **descriptor)
+@@ -1634,6 +1637,17 @@ SweetHIDButtons::newReportDescriptor(OSData **descriptor)
  	    0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
  	    0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
  	    0xc0,
 +	    /* 0335: Keyboard page Power key in its own top-level collection;
 +	     * bit 4 of the same input report (report grows to 2 bytes). */
 +	    0x05, 0x07, 0x09, 0x66, 0xa1, 0x01,
++	    /* 0335: re-declare Usage inside the collection: the parser clears
++	     * the local usage list after every item, so the Usage before the
++	     * Collection would leave the input element with usage 0. */
++	    0x09, 0x66,
 +	    0x15, 0x00, 0x25, 0x01,
 +	    0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
 +	    0x75, 0x03, 0x95, 0x01, 0x81, 0x03,
@@ -51,7 +55,7 @@ index 339274b..d8dedf1 100644
  	};
  	if (!descriptor) {
  		return false;
-@@ -1661,7 +1671,8 @@ SweetHIDButtons::start(IOService *provider)
+@@ -1661,7 +1675,8 @@ SweetHIDButtons::start(IOService *provider)
  	fButtons = 0;
  	fReportTimer = NULL;
  	fReported = 0;
@@ -61,7 +65,7 @@ index 339274b..d8dedf1 100644
  		fDownTime[i] = 0;
  	}
  	IOWorkLoop *workLoop = getWorkLoop();
-@@ -1686,6 +1697,9 @@ SweetHIDButtons::start(IOService *provider)
+@@ -1686,6 +1701,9 @@ SweetHIDButtons::start(IOService *provider)
  			fTest->setTimeoutMS(fTestSecs * 1000);
  		}
  	}
@@ -71,7 +75,7 @@ index 339274b..d8dedf1 100644
  	gSweetButtons = this;
  	IOLog("SWEET HID: buttons registered (test every %u s mode %u)\n", fTestSecs, fTestMode);
  	return true;
-@@ -1698,9 +1712,10 @@ SweetHIDButtons::key(UInt32 usage, bool down)
+@@ -1698,9 +1716,10 @@ SweetHIDButtons::key(UInt32 usage, bool down)
  
  	switch (usage) {
  	case kHIDUsage_Csmr_Menu:            idx = 0; break;
@@ -83,7 +87,7 @@ index 339274b..d8dedf1 100644
  	default:
  		IOLog("SWEET HID: key 0x%x %s unsupported\n", (unsigned)usage, down ? "down" : "up");
  		return;
-@@ -1714,10 +1729,10 @@ SweetHIDButtons::key(UInt32 usage, bool down)
+@@ -1714,10 +1733,10 @@ SweetHIDButtons::key(UInt32 usage, bool down)
  	if (!down) {
  		return;
  	}
@@ -96,7 +100,7 @@ index 339274b..d8dedf1 100644
  	fDownTime[idx] = now;
  	IOLockUnlock(fLock);
  	if (fReportTimer) {
-@@ -1729,14 +1744,15 @@ void
+@@ -1729,14 +1748,15 @@ void
  SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	SweetHIDButtons *self = (SweetHIDButtons *)owner;
@@ -116,7 +120,7 @@ index 339274b..d8dedf1 100644
  	UInt32 waitMs = 0;
  
  	if (!self || !self->fLock) {
-@@ -1744,8 +1760,8 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -1744,8 +1764,8 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  	IOLockLock(self->fLock);
  	previous = self->fReported;
@@ -127,7 +131,7 @@ index 339274b..d8dedf1 100644
  		if (!(self->fButtons & bit)) {
  			continue;
  		}
-@@ -1767,16 +1783,16 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -1767,16 +1787,16 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
  				waitMs = remain_ms;
  			}
  		} else {
@@ -148,7 +152,7 @@ index 339274b..d8dedf1 100644
  		if (!(changed & bit)) {
  			continue;
  		}
-@@ -1799,7 +1815,7 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -1799,7 +1819,7 @@ SweetHIDButtons::reportFired(OSObject *owner, IOTimerEventSource *sender)
  	if (!changed || !self->fReadyForInputReports) {
  		return;
  	}
