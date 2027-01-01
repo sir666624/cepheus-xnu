@@ -1,0 +1,63 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: power-key diagnostic deepen SpringBoard send stack and skip CA commits (0340)
+
+0415-t2 showed the first screen-on power key press only emitted backboardd
+sends 0x5b8dcc/0x5b8d83/0x5b8d9d; the 0x5b8dcc stack ends (at the 10-frame
+limit) in SB+86cc50 = _updateHIDUISensorModeForBacklightState:source:, so its
+caller (setBacklightState:source: vs another button/sleep path) is cut off.
+Also 0x5b8d83/0x5b8d9d never got a stack because 0x9c42 CA transaction commits
+ate the 120-send per-window budget.
+Extend the SpringBoard sender frame-pointer walk to 24 frames, printed as the
+existing 10-frame line plus a second line "SWEET IPC: sb stk2 id=0x.. tid ..
+bt x14" when there are more frames, and skip logging/counting id 0x9c42.
+Pure diagnostic, no behavior change.
+---
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -134,7 +134,7 @@
+ {
+ 	arm_saved_state_t *ss;
+ 	arm_saved_state64_t *st;
+-	uint64_t fp, bt[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++	uint64_t fp, bt[24] = { 0 };
+ 	unsigned int n = 0;
+ 
+ 	ss = get_user_regs(current_thread());
+@@ -143,7 +143,7 @@
+ 	}
+ 	st = saved_state64(ss);
+ 	fp = st->fp;
+-	while (n < 10 && fp >= 0x100000000ULL && fp < 0x10000000000ULL && (fp & 7) == 0) {
++	while (n < 24 && fp >= 0x100000000ULL && fp < 0x10000000000ULL && (fp & 7) == 0) {
+ 		uint64_t frame[2];
+ 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+ 			break;
+@@ -162,6 +162,17 @@
+ 	    (unsigned long long)bt[3], (unsigned long long)bt[4], (unsigned long long)bt[5],
+ 	    (unsigned long long)bt[6], (unsigned long long)bt[7], (unsigned long long)bt[8],
+ 	    (unsigned long long)bt[9]);
++	if (n > 10) {
++		printf("SWEET IPC: sb stk2 id=0x%x tid %llu bt %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
++		    id, (unsigned long long)thread_tid(current_thread()),
++		    (unsigned long long)bt[10], (unsigned long long)bt[11],
++		    (unsigned long long)bt[12], (unsigned long long)bt[13],
++		    (unsigned long long)bt[14], (unsigned long long)bt[15],
++		    (unsigned long long)bt[16], (unsigned long long)bt[17],
++		    (unsigned long long)bt[18], (unsigned long long)bt[19],
++		    (unsigned long long)bt[20], (unsigned long long)bt[21],
++		    (unsigned long long)bt[22], (unsigned long long)bt[23]);
++	}
+ }
+ 
+ void
+@@ -186,7 +197,8 @@
+ 	}
+ 	printf("SWEET IPC: %s -> %d %s id=0x%x sz=%u bits=0x%x\n", tag, pid, peer,
+ 	    (unsigned)hdr->msgh_id, (unsigned)hdr->msgh_size, (unsigned)hdr->msgh_bits);
+-	if (tag[0] == 's' && sweet_sb_stk_left > 0) {
++	if (tag[0] == 's' && sweet_sb_stk_left > 0 &&
++	    (unsigned)hdr->msgh_id != 0x9c42) {
+ 		sweet_sb_stk_left--;
+ 		sweet_ipc_log_sb_stack((unsigned)hdr->msgh_id);
+ 	}
