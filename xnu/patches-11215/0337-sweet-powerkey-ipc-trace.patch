@@ -1,0 +1,212 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: power-key diagnostic backboardd mach-send trace + display-power caller ustack (0337)
+
+fast0412 showed the kernel HID path is identical for every power key:
+backboardd reads the event from the HID queue but only the first press
+after boot produces the SpringBoard AKS burst and a display change.
+Pure diagnostic, no behavior change:
+1. sweet_hid_key() opens a 1.5 s window on key down (power/volume) and
+   mach_msg_trap_send() logs every message sent by backboardd in that
+   window (destination pid/name, msgh_id, size, bits), so we can see
+   whether backboardd still posts the power-key event to SpringBoard
+   after the first press (volume keys are the positive control).
+2. RequestPowerChange logs the caller's user frame-pointer chain so the
+   first-wake display-on request can be attributed (IPC vs HID thread).
+---
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -21,6 +21,10 @@
+ #include <sys/proc_internal.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++#include <mach/message.h>
++#include <ipc/ipc_port.h>
+ #include <pexpert/pexpert.h>
+ 
+ extern task_t proc_task(proc_t);
+@@ -72,6 +76,63 @@
+ static volatile int sweet_sample_tag;
+ static thread_t sweet_sample_kick_waiter;
+ 
++/*
++ * 0337: backboardd mach sends around hardware key presses.  sweet_hid_key()
++ * opens a short window on every hardware key down; while it is open,
++ * mach_msg_trap_send() calls sweet_ipc_trace_send() for each message, which
++ * logs the sends made by backboardd (destination pid/name, msgh_id, size,
++ * bits).  This shows whether backboardd still posts the power-key event to
++ * SpringBoard after the first press (volume keys are the positive control).
++ */
++static volatile uint64_t sweet_ipc_trace_until;   /* AbsoluteTime deadline, 0 = off */
++
++void
++sweet_ipc_trace_arm(int key, int down, unsigned int ms)
++{
++	uint64_t deadline;
++
++	if (!down) {
++		return;
++	}
++	nanoseconds_to_deadline((uint64_t)ms * 1000000ULL, &deadline);
++	sweet_ipc_trace_until = deadline;
++	printf("SWEET IPC: window open key=%d for %u ms\n", key, ms);
++}
++
++int
++sweet_ipc_trace_active(void)
++{
++	uint64_t until = sweet_ipc_trace_until;
++
++	if (until == 0) {
++		return 0;
++	}
++	if (mach_absolute_time() > until) {
++		sweet_ipc_trace_until = 0;
++		return 0;
++	}
++	return 1;
++}
++
++void
++sweet_ipc_trace_send(mach_msg_header_t *hdr)
++{
++	char name[32], peer[32];
++	pid_t pid;
++
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "backboardd") != 0) {
++		return;
++	}
++	pid = ipc_port_get_receiver_task(hdr->msgh_remote_port, NULL);
++	peer[0] = 0;
++	if (pid > 0) {
++		proc_name(pid, peer, sizeof(peer));
++	}
++	printf("SWEET IPC: bbd -> %d %s id=0x%x sz=%u bits=0x%x\n", pid, peer,
++	    (unsigned)hdr->msgh_id, (unsigned)hdr->msgh_size, (unsigned)hdr->msgh_bits);
++}
++
+ void
+ sweet_sample_trigger(int down)
+ {
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -130,6 +130,10 @@
+ void
+ mach_msg_receive_results_complete(ipc_object_t object);
+ 
++/* 0337: key-press backboardd mach send trace (bsd/dev/sweet_sample.c) */
++extern int sweet_ipc_trace_active(void);
++extern void sweet_ipc_trace_send(mach_msg_header_t *hdr);
++
+ const security_token_t KERNEL_SECURITY_TOKEN = KERNEL_SECURITY_TOKEN_VALUE;
+ const audit_token_t KERNEL_AUDIT_TOKEN = KERNEL_AUDIT_TOKEN_VALUE;
+ 
+@@ -728,6 +732,11 @@
+ 		return mr;
+ 	}
+ 
++	/* 0337: log backboardd sends while a hardware key press window is open. */
++	if (sweet_ipc_trace_active()) {
++		sweet_ipc_trace_send(ikm_header(kmsg));
++	}
++
+ 	mr = ipc_kmsg_send(kmsg, options, msg_timeout);
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1552,6 +1552,7 @@
+ extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
+ extern "C" uint64_t sweet_fb_swap_total(void);  /* 0289: SweetFramebuffer.cpp */
+ extern "C" void sweet_sample_trigger(int down);  /* 0329: sweet_sample.c */
++extern "C" void sweet_ipc_trace_arm(int key, int down, unsigned int ms);  /* 0337: sweet_sample.c */
+ 
+ class SweetHIDButtons : public IOHIDDevice {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+@@ -2099,6 +2100,10 @@
+ 	if (key == 0) {
+ 		sweet_sample_trigger(down != 0);
+ 	}
++	/* 0337: power/volume down opens a 1.5 s backboardd mach send trace window. */
++	if (down && key <= 2) {
++		sweet_ipc_trace_arm(key, down, 1500);
++	}
+ }
+ 
+ extern "C" void
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -133,9 +133,14 @@
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
++#include <mach/thread_status.h>
++#include <libkern/copyio.h>
+ #include <sys/proc.h>
+ #include <sys/errno.h>
+ 
++extern "C" arm_saved_state_t *get_user_regs(thread_t);
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -858,6 +863,44 @@
+ 	return true;
+ }
+ 
++/*
++ * 0337: log the user frame-pointer chain of the thread that called
++ * RequestPowerChange (backboardd's IOMobileFramebuffer client thread), to tell
++ * an IPC-driven backlight request from a HID event thread one.
++ */
++static void
++sweet_fb_log_ustack(const char *tag)
++{
++	arm_saved_state_t *ss;
++	arm_saved_state64_t *st;
++	uint64_t fp, bt[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++	unsigned int n = 0;
++
++	ss = get_user_regs(current_thread());
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	st = saved_state64(ss);
++	fp = st->fp;
++	while (n < 8 && fp >= 0x100000000ULL && fp < 0x10000000000ULL && (fp & 7) == 0) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		bt[n++] = frame[1] & 0x0000ffffffffffffULL;
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	IOLog("SWEET FB USTACK %s pc %llx lr %llx fp %llx sp %llx bt %llx %llx %llx %llx %llx %llx %llx %llx\n",
++	    tag, (unsigned long long)st->pc, (unsigned long long)st->lr,
++	    (unsigned long long)st->fp, (unsigned long long)st->sp,
++	    (unsigned long long)bt[0], (unsigned long long)bt[1], (unsigned long long)bt[2],
++	    (unsigned long long)bt[3], (unsigned long long)bt[4], (unsigned long long)bt[5],
++	    (unsigned long long)bt[6], (unsigned long long)bt[7]);
++}
++
+ void
+ AppleCLCD::requestPowerChange(bool off)
+ {
+@@ -875,6 +918,7 @@
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		IOLog("SWEET FB: display %s (from %s)\n", off ? "off" : "on", name);
++		sweet_fb_log_ustack(off ? "off" : "on");   /* 0337 */
+ 	}
+ 	if (off)
+ 		sweet_aks_notify_lock_state();
