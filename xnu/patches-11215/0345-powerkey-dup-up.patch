@@ -1,0 +1,153 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: 0345 duplicate power-key release 300 ms after first power up
+
+0344/0419c showed the first power-key press (wake) creates
+SBLockHardwareButton activeButtonAssertion and it is never invalidated
+though the up report/HID event is sent and delivered.  Later power presses
+then produce no buttonDown actions (no caps, no wake/sleep), while HID
+delivery stays normal.  Hypothesis: the warn/up event does not finish the
+SpringBoard SBPressGestureRecognizer during the wake transition, leaving
+its press unbalanced and the assertion/coordinator active set stuck.
+Single-variable workaround: for the first power-key release after boot,
+schedule one extra unchanged {0} report 300 ms later and force
+IOHIDEventDriver to dispatch it as a second Ended (phase 4) power-key
+event.  An Ended with no matching Began makes SBPressGestureRecognizer end
+as cancelled/failed so buttonDown: invalidates the leaked assertion and
+releases the coordinator.  Only the first power up is duplicated.
+---
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1514,6 +1514,10 @@
+ 	event->release();
+ }
+ 
++/* 0345: set by SweetHIDButtons::dupUpFired so an unchanged {0} report still
++ * dispatches one extra power-key release event (phase Ended). */
++static volatile int sweet_hid_force_power_up;
++
+ void
+ IOHIDEventDriver::handleInterruptReport(AbsoluteTime timeStamp, IOMemoryDescriptor *report,
+     IOHIDReportType reportType, UInt32 reportID)
+@@ -1531,6 +1535,16 @@
+ 			continue;
+ 		}
+ 		if (element->getTimeStamp() != timeStamp) {
++			/* 0345: unchanged element (timestamp not updated by processReport)
++			 * can still be force-dispatched as one extra power release. */
++			if (sweet_hid_force_power_up && element->getValue() == 0 &&
++			    element->getUsagePage() == kHIDPage_Consumer &&
++			    element->getUsage() == kHIDUsage_Csmr_Power) {
++				sweet_hid_force_power_up = 0;
++				IOLog("SWEET HID: IOHIDEventDriver forced power up event\n");
++				dispatchKeyboardEvent(timeStamp, element->getUsagePage(),
++				    element->getUsage(), 0, 1, 0, 0, 0);
++			}
+ 			continue;
+ 		}
+ 		UInt32 previous = element->getPreviousValue() != 0;
+@@ -1564,6 +1578,7 @@
+ private:
+ 	static void testFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static void reportFired(OSObject *owner, IOTimerEventSource *sender);
++	static void dupUpFired(OSObject *owner, IOTimerEventSource *sender);
+ 	IOTimerEventSource *fTest;
+ 	UInt32 fTestSecs;
+ 	UInt32 fTestCount;
+@@ -1574,6 +1589,7 @@
+ 	UInt8 fButtons;
+ 	uint64_t fDownTime[4];
+ 	IOTimerEventSource *fReportTimer;
++	IOTimerEventSource *fDupUpTimer;
+ 	UInt8 fReported;
+ };
+ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDDevice);
+@@ -1661,6 +1677,7 @@
+ 	fTapDown = 0;
+ 	fButtons = 0;
+ 	fReportTimer = NULL;
++	fDupUpTimer = NULL;
+ 	fReported = 0;
+ 	for (int i = 0; i < 4; i++) {
+ 		fDownTime[i] = 0;
+@@ -1672,6 +1689,11 @@
+ 		IOLog("SWEET HID: button report timer init failed\n");
+ 		return false;
+ 	}
++	fDupUpTimer = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::dupUpFired);
++	if (!fDupUpTimer || workLoop->addEventSource(fDupUpTimer) != kIOReturnSuccess) {
++		IOLog("SWEET HID: duplicate power-up timer init failed\n");
++		fDupUpTimer = NULL;
++	}
+ 	/* 0280: NativeHidInput pattern: HIDDefaultBehavior before IOHIDDevice::start. */
+ 	setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+ 	setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
+@@ -1739,6 +1761,7 @@
+ 	UInt8 desired = 0;
+ 	UInt8 changed;
+ 	UInt32 waitMs = 0;
++	int scheduleDupUp = 0;
+ 
+ 	if (!self || !self->fLock) {
+ 		return;
+@@ -1792,11 +1815,26 @@
+ 	if (changed) {
+ 		self->fReported = desired;
+ 	}
++	/* 0345: once after boot, the wake press's release leaves SpringBoard's
++	 * SBLockHardwareButton active assertion/coordinator active set stuck.
++	 * Schedule one extra release report 300 ms later; the driver force-
++	 * dispatches it as a second Ended power-key event to end the gesture. */
++	if ((previous & 0x2) && !(desired & 0x2)) {
++		static bool first_power_up_done;
++		if (!first_power_up_done) {
++			first_power_up_done = true;
++			scheduleDupUp = 1;
++		}
++	}
+ 	IOLockUnlock(self->fLock);
+ 
+ 	if (waitMs && sender) {
+ 		sender->setTimeoutMS(waitMs);
+ 	}
++	if (scheduleDupUp && self->fDupUpTimer) {
++		self->fDupUpTimer->setTimeoutMS(300);
++		IOLog("SWEET HID: duplicate power up scheduled in 300 ms\n");
++	}
+ 	if (!changed || !self->fReadyForInputReports) {
+ 		return;
+ 	}
+@@ -1814,6 +1852,34 @@
+ 	}
+ 	buffer->release();
+ }
++
++void
++SweetHIDButtons::dupUpFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDButtons *self = (SweetHIDButtons *)owner;
++
++	(void)sender;
++	if (!self || !self->fReadyForInputReports) {
++		return;
++	}
++	IOLockLock(self->fLock);
++	UInt8 report[1] = { self->fReported };
++	IOLockUnlock(self->fLock);
++	sweet_hid_force_power_up = 1;
++	IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report,
++	    sizeof(report), kIODirectionOut);
++	if (!buffer) {
++		sweet_hid_force_power_up = 0;
++		return;
++	}
++	IOLog("SWEET HID: duplicate power up report\n");
++	IOReturn kr = self->handleReport(buffer, kIOHIDReportTypeInput, 0);
++	if (kr != kIOReturnSuccess) {
++		IOLog("SWEET HID: duplicate power up report failed kr=0x%x\n", (unsigned)kr);
++		sweet_hid_force_power_up = 0;
++	}
++	buffer->release();
++}
+ 
+ void
+ SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
