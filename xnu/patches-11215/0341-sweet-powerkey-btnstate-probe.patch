@@ -1,0 +1,284 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: power-key diagnostic probe SpringBoard SBLockHardwareButton state (0341)
+
+0416 confirmed the power key works only on the first press after boot (wake
+from dark) and that press#1 leaves SpringBoard ignoring all later presses,
+even though backboardd still delivers the same HID down/up pair to
+SpringBoard. Static reading of -[SBLockHardwareButton buttonDown:] shows
+both the down branch (state==1) and the up branch (state 3..5) return
+early when _shouldRunActions (x21) is 0; up invalidation of the active
+assertion only runs when the up event reaches buttonDown:, so a missed up
+would leak the coordinator assertion and suppress every later press.
+Pure diagnostic: capture SBLockHardwareButton self from the buttonDown:
+frame on the press#1 wake-send stack, then dump its ivars (+0xb58 press
+count, +0xb5c coordinator, +0xb60 active assertion) and the coordinator
+sets (+0x20/+0x28/+0x38/+0x40 with the count field at +0x10) on later
+key samples (0/10/30/80/150 ms) and on every SpringBoard send in the key
+window. Also restrict SpringBoard stack capture to sends to backboardd
+and to SpringBoard itself so the 0xaf2/0xafa storm no longer eats the
+120-send budget. No behavior change.
+---
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -26,6 +26,9 @@
+ #include <mach/message.h>
+ #include <mach/thread_status.h>
+ #include <pexpert/pexpert.h>
++/* 0341: SpringBoard lock-button state probe */
++#include <vm/vm_shared_region_xnu.h>
++extern kern_return_t vm_map_read_user(vm_map_t map, user_addr_t uaddr, void *kaddr, vm_size_t len);
+ 
+ /* 0337: ipc_port.h is not on the bsd include path; declare the one symbol used */
+ extern pid_t ipc_port_get_receiver_task(ipc_port_t port, uintptr_t *task);
+@@ -107,6 +110,9 @@
+ 	sweet_ipc_trace_until = deadline;
+ 	/* 0339: only the power key logs SpringBoard send stacks */
+ 	sweet_sb_stk_left = (key == 0) ? SWEET_SB_STK_MAX : 0;
++	/* 0341: reset the button state dump budget per key window */
++	sweet_btn_dumps = 0;
++	sweet_btn_last_dump = 0;
+ 	printf("SWEET IPC: window open key=%d for %u ms\n", key, ms);
+ }
+ 
+@@ -125,17 +131,144 @@
+ 	return 1;
+ }
+ 
++/* 0341: SpringBoard lock-button state probe.
++ *
++ * -[SBLockHardwareButton buttonDown:] (unslid 0x1d8cd4150..0x1d8cd439c) keeps
++ * self in x20 and _shouldRunActions in x21 in its frame (fp-0x10 / fp-0x18),
++ * and both the state==1 (down) and state 3..5 (up) branches return early
++ * without doing anything when _shouldRunActions is 0 (cbz w21).  The saved
++ * return address of a callee frame points into buttonDown:, so the caller
++ * frame (*[callee fp]) is buttonDown:'s frame.
++ * Remember self the first time a SpringBoard send stack passes through
++ * buttonDown:, then dump the button ivars (+0xb58 press count, +0xb5c
++ * coordinator, +0xb60 active assertion) and the coordinator sets
++ * (+0x20/+0x28/+0x38/+0x40 plus the count field at set+0x10) on every later
++ * key sample and SpringBoard send.  Pure diagnostic, no behavior change.
++ */
++#define SWEET_BTN_DOWN_LO  0x1d8cd4150ULL
++#define SWEET_BTN_DOWN_HI  0x1d8cd43a0ULL
++static uint64_t sweet_btn_self;
++static int sweet_btn_caps;
++static int sweet_btn_dumps;
++static uint64_t sweet_btn_last_dump;
++static task_t sweet_sb_task_found;
++
++static int
++sweet_rd64(vm_map_t map, uint64_t addr, uint64_t *out)
++{
++	*out = 0;
++	if (map == VM_MAP_NULL || addr < 0x100000000ULL || addr >= 0x800000000000ULL) {
++		return -1;
++	}
++	if (vm_map_read_user(map, (user_addr_t)addr, out, sizeof(*out)) != KERN_SUCCESS) {
++		*out = 0;
++		return -1;
++	}
++	return 0;
++}
++
++static uint64_t
++sweet_slide_of(task_t task)
++{
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	uint64_t slide = 0;
++
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	return slide;
++}
++
++static void
++sweet_btn_dump(task_t task, const char *why)
++{
++	vm_map_t map;
++	uint64_t now, cnt = 0, coord = 0, asrt = 0, sw = 0, sw2 = 0, sw3 = 0;
++	uint64_t c20 = 0, c28 = 0, c38 = 0, c40 = 0;
++	uint64_t w20 = 0, w28 = 0, w38 = 0, w40 = 0;
++
++	if (sweet_btn_self == 0 || task == TASK_NULL || sweet_btn_dumps >= 200) {
++		return;
++	}
++	now = mach_absolute_time();
++	if (sweet_btn_last_dump != 0) {
++		uint64_t dt;
++		absolutetime_to_nanoseconds(now - sweet_btn_last_dump, &dt);
++		if (dt < 20ULL * 1000 * 1000) {
++			return;
++		}
++	}
++	map = get_task_map(task);
++	if (map == VM_MAP_NULL) {
++		return;
++	}
++	sweet_btn_last_dump = now;
++	sweet_btn_dumps++;
++	(void)sweet_rd64(map, sweet_btn_self + 0xb58, &cnt);
++	(void)sweet_rd64(map, sweet_btn_self + 0xb5c, &coord);
++	(void)sweet_rd64(map, sweet_btn_self + 0xb60, &asrt);
++	(void)sweet_rd64(map, sweet_btn_self + 0xb8c, &sw);
++	(void)sweet_rd64(map, sweet_btn_self + 0xba4, &sw2);
++	(void)sweet_rd64(map, sweet_btn_self + 0xb9c, &sw3);
++	if (coord != 0) {
++		(void)sweet_rd64(map, coord + 0x20, &c20);
++		(void)sweet_rd64(map, coord + 0x28, &c28);
++		(void)sweet_rd64(map, coord + 0x38, &c38);
++		(void)sweet_rd64(map, coord + 0x40, &c40);
++		if (c20 != 0) (void)sweet_rd64(map, c20 + 0x10, &w20);
++		if (c28 != 0) (void)sweet_rd64(map, c28 + 0x10, &w28);
++		if (c38 != 0) (void)sweet_rd64(map, c38 + 0x10, &w38);
++		if (c40 != 0) (void)sweet_rd64(map, c40 + 0x10, &w40);
++	}
++	printf("SWEET BTN %s: count=%llx asrt=%llx coord=%llx sw=%llx/%llx/%llx c20=%llx:%llx c28=%llx:%llx c38=%llx:%llx c40=%llx:%llx\n",
++	    why, (unsigned long long)cnt, (unsigned long long)asrt, (unsigned long long)coord,
++	    (unsigned long long)sw, (unsigned long long)sw2, (unsigned long long)sw3,
++	    (unsigned long long)c20, (unsigned long long)w20,
++	    (unsigned long long)c28, (unsigned long long)w28,
++	    (unsigned long long)c38, (unsigned long long)w38,
++	    (unsigned long long)c40, (unsigned long long)w40);
++}
++
++static int
++sweet_sb_find_proc(proc_t p, __unused void *arg)
++{
++	char name[32];
++
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (strcmp(name, "SpringBoard") == 0) {
++		sweet_sb_task_found = proc_task(p);
++		return PROC_RETURNED_DONE;
++	}
++	return PROC_RETURNED;
++}
++
++static void
++sweet_btn_dump_sb(const char *why)
++{
++	if (sweet_btn_self == 0) {
++		return;
++	}
++	sweet_sb_task_found = TASK_NULL;
++	proc_iterate(PROC_ALLPROCLIST, sweet_sb_find_proc, NULL, NULL, NULL);
++	sweet_btn_dump(sweet_sb_task_found, why);
++}
++
+ /* 0339: log the user frame-pointer chain (and tid) of the SpringBoard thread
+  * that is sending a message during a power-key window, to see which user code
+  * path (HID event delivery, gesture recognizer, SBLockHardwareButton buttonDown:
+- * or wake request) is running when SpringBoard does or does not answer. */
++ * or wake request) is running when SpringBoard does or does not answer.
++ * 0341: also detect the buttonDown: caller frame and capture the button. */
+ static void
+ sweet_ipc_log_sb_stack(unsigned int id)
+ {
+ 	arm_saved_state_t *ss;
+ 	arm_saved_state64_t *st;
+-	uint64_t fp, bt[24] = { 0 };
+-	unsigned int n = 0;
++	uint64_t fp, bt[24] = { 0 }, fpr[32], lrr[32];
++	unsigned int n = 0, nf = 0;
++	task_t task = current_task();
++	vm_map_t map = get_task_map(task);
++	uint64_t slide = sweet_slide_of(task);
+ 
+ 	ss = get_user_regs(current_thread());
+ 	if (ss == NULL || !is_saved_state64(ss)) {
+@@ -143,17 +276,23 @@
+ 	}
+ 	st = saved_state64(ss);
+ 	fp = st->fp;
+-	while (n < 24 && fp >= 0x100000000ULL && fp < 0x10000000000ULL && (fp & 7) == 0) {
++	while (nf < 32 && fp >= 0x100000000ULL && fp < 0x10000000000ULL && (fp & 7) == 0) {
+ 		uint64_t frame[2];
+-		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++		if (vm_map_read_user(map, (user_addr_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+ 			break;
+ 		}
+-		bt[n++] = frame[1] & 0x0000ffffffffffffULL;
++		fpr[nf] = fp;
++		lrr[nf] = frame[1] & 0x0000ffffffffffffULL;
++		if (nf < 24) {
++			bt[nf] = lrr[nf];
++		}
++		nf++;
+ 		if (frame[0] <= fp) {
+ 			break;
+ 		}
+ 		fp = frame[0];
+ 	}
++	n = nf < 24 ? nf : 24;
+ 	printf("SWEET IPC: sb stk id=0x%x tid %llu pc %llx lr %llx fp %llx sp %llx bt %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+ 	    id, (unsigned long long)thread_tid(current_thread()),
+ 	    (unsigned long long)st->pc, (unsigned long long)st->lr,
+@@ -173,6 +312,29 @@
+ 		    (unsigned long long)bt[20], (unsigned long long)bt[21],
+ 		    (unsigned long long)bt[22], (unsigned long long)bt[23]);
+ 	}
++	/* 0341: is any frame returning into SBLockHardwareButton buttonDown:? */
++	for (unsigned int i = 0; i + 1 < nf; i++) {
++		uint64_t lr = lrr[i];
++		if (lr >= slide + SWEET_BTN_DOWN_LO && lr < slide + SWEET_BTN_DOWN_HI) {
++			uint64_t bfp = fpr[i + 1], self = 0, x21 = 0, recog = 0, coord = 0, asrt = 0;
++			(void)sweet_rd64(map, bfp - 0x10, &self);
++			(void)sweet_rd64(map, bfp - 0x18, &x21);
++			(void)sweet_rd64(map, bfp - 0x8, &recog);
++			if (self != 0) {
++				(void)sweet_rd64(map, self + 0xb5c, &coord);
++				(void)sweet_rd64(map, self + 0xb60, &asrt);
++				if (sweet_btn_self == 0) {
++					sweet_btn_self = self;
++				}
++				sweet_btn_caps++;
++				printf("SWEET BTN: cap id=0x%x lr=0x%llx self=0x%llx shouldRun=0x%llx recog=0x%llx coord=0x%llx asrt=0x%llx\n",
++				    id, (unsigned long long)(lr - slide), (unsigned long long)self,
++				    (unsigned long long)x21, (unsigned long long)recog,
++				    (unsigned long long)coord, (unsigned long long)asrt);
++			}
++			break;
++		}
++	}
+ }
+ 
+ void
+@@ -197,8 +359,15 @@
+ 	}
+ 	printf("SWEET IPC: %s -> %d %s id=0x%x sz=%u bits=0x%x\n", tag, pid, peer,
+ 	    (unsigned)hdr->msgh_id, (unsigned)hdr->msgh_size, (unsigned)hdr->msgh_bits);
++	if (tag[0] == 's') {
++		/* 0341: button/coordinator state on every SpringBoard send */
++		sweet_btn_dump(current_task(), "sb");
++	}
++	/* 0341: only backboardd and SpringBoard self sends get a stack (the
++	 * 0xaf2/0xafa storm to -1 used to eat the 120-send budget) */
+ 	if (tag[0] == 's' && sweet_sb_stk_left > 0 &&
+-	    (unsigned)hdr->msgh_id != 0x9c42) {
++	    (unsigned)hdr->msgh_id != 0x9c42 &&
++	    (strcmp(peer, "backboardd") == 0 || strcmp(peer, "SpringBoard") == 0)) {
+ 		sweet_sb_stk_left--;
+ 		sweet_ipc_log_sb_stack((unsigned)hdr->msgh_id);
+ 	}
+@@ -242,6 +411,7 @@
+ 		static const int delays_ms[] = { 10, 30, 80, 150 };
+ 		printf("SMPK --- power key %s +0ms\n", tag ? "down" : "up");
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++		sweet_btn_dump_sb("k0ms");
+ 		for (unsigned di = 0; di < sizeof(delays_ms) / sizeof(delays_ms[0]); di++) {
+ 			int ticks = (delays_ms[di] * hz) / 1000;
+ 			if (ticks < 1) {
+@@ -250,6 +420,11 @@
+ 			(void)tsleep((caddr_t)&sweet_sample_kick_waiter, PZERO, "sweetkck", ticks);
+ 			printf("SMPK --- power key %s +%dms\n", tag ? "down" : "up", delays_ms[di]);
+ 			proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++			{
++				char why[16];
++				snprintf(why, sizeof(why), "k%dms", delays_ms[di]);
++				sweet_btn_dump_sb(why);
++			}
+ 		}
+ 	}
+ }
