@@ -1,0 +1,230 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: 0343 power-key probe via ivar offset table, coord set heads, forced k dumps
+
+0341 read SBLockHardwareButton ivars at fixed self+0xb58.. offsets, but
+buttonDown: loads them through the class ivar offset table
+(adrp 0x1ecd54000; ldrsw [base+entry]; ldr [self+off]), so the values
+logged were ASCII from nearby strings. Read the 32-bit entry relative to
+the shared-region slide and dereference self+off (0xb58 count, 0xb5c
+coordinator, 0xb60 assertion, 0xb30 action service, 0xb24 inline).
+Also dump coordinator +0x18/+0x30 and the first three header qwords of
+each set (+0x20/+0x28/+0x38/+0x40) to see which set keeps a button id,
+and make the k0/k10/k30/k80/k150 samples dump unconditionally before
+proc_iterate so the 20 ms throttle and sampling delay do not swallow
+them. Pure diagnostic, no behavior change.
+---
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -169,6 +169,44 @@
+ 	return 0;
+ }
+ 
++static int
++sweet_rd32(vm_map_t map, uint64_t addr, uint32_t *out)
++{
++	*out = 0;
++	if (map == VM_MAP_NULL || addr < 0x100000000ULL || addr >= 0x800000000000ULL) {
++		return -1;
++	}
++	if (vm_map_read_user(map, (user_addr_t)addr, out, sizeof(*out)) != KERN_SUCCESS) {
++		*out = 0;
++		return -1;
++	}
++	return 0;
++}
++
++/* 0343: read an SBLockHardwareButton ivar through the class ivar offset table.
++ * buttonDown: loads the offset with adrp 0x1ecd54000 / ldrsw [base+entry] and
++ * then reads [self+off].  entry 0xb58 press count, 0xb5c coordinator,
++ * 0xb60 active assertion, 0xb30 action service, 0xb24 inline object. */
++#define SWEET_BTN_IVAR_TABLE 0x1ecd54000ULL
++static uint64_t
++sweet_btn_ivar(vm_map_t map, uint64_t slide, uint64_t self, uint32_t entry, int32_t *off_out)
++{
++	uint32_t raw = 0;
++	uint64_t val = 0;
++	int32_t off = 0;
++
++	if (sweet_rd32(map, slide + SWEET_BTN_IVAR_TABLE + entry, &raw) == 0) {
++		off = (int32_t)raw;
++		if (off > 0 && off < 0x10000) {
++			(void)sweet_rd64(map, self + (uint64_t)off, &val);
++		}
++	}
++	if (off_out != NULL) {
++		*off_out = off;
++	}
++	return val;
++}
++
+ /* bsd builds do not define MACH_KERNEL_PRIVATE, so struct vm_shared_region
+  * is opaque here; its first two fields (osfmk/vm/vm_shared_region_xnu.h)
+  * are sr_ref_count then sr_slide. */
+@@ -191,18 +229,20 @@
+ }
+ 
+ static void
+-sweet_btn_dump(task_t task, const char *why)
++sweet_btn_dump(task_t task, const char *why, int force)
+ {
+ 	vm_map_t map;
+-	uint64_t now, cnt = 0, coord = 0, asrt = 0, sw = 0, sw2 = 0, sw3 = 0;
+-	uint64_t c20 = 0, c28 = 0, c38 = 0, c40 = 0;
+-	uint64_t w20 = 0, w28 = 0, w38 = 0, w40 = 0;
++	uint64_t now, slide, cnt = 0, coord = 0, asrt = 0, acts = 0, inl = 0;
++	uint64_t c18 = 0, c20 = 0, c28 = 0, c30 = 0, c38 = 0, c40 = 0;
++	uint64_t h20[3] = { 0 }, h28[3] = { 0 }, h38[3] = { 0 }, h40[3] = { 0 };
++	int32_t o_cnt = 0, o_coord = 0, o_asrt = 0, o_acts = 0, o_inl = 0;
++	static const unsigned int setoff[3] = { 0x8, 0x10, 0x18 };
+ 
+ 	if (sweet_btn_self == 0 || task == TASK_NULL || sweet_btn_dumps >= 200) {
+ 		return;
+ 	}
+ 	now = mach_absolute_time();
+-	if (sweet_btn_last_dump != 0) {
++	if (!force && sweet_btn_last_dump != 0) {
+ 		uint64_t dt;
+ 		absolutetime_to_nanoseconds(now - sweet_btn_last_dump, &dt);
+ 		if (dt < 20ULL * 1000 * 1000) {
+@@ -213,31 +253,39 @@
+ 	if (map == VM_MAP_NULL) {
+ 		return;
+ 	}
++	slide = sweet_slide_of(task);
+ 	sweet_btn_last_dump = now;
+ 	sweet_btn_dumps++;
+-	(void)sweet_rd64(map, sweet_btn_self + 0xb58, &cnt);
+-	(void)sweet_rd64(map, sweet_btn_self + 0xb5c, &coord);
+-	(void)sweet_rd64(map, sweet_btn_self + 0xb60, &asrt);
+-	(void)sweet_rd64(map, sweet_btn_self + 0xb8c, &sw);
+-	(void)sweet_rd64(map, sweet_btn_self + 0xba4, &sw2);
+-	(void)sweet_rd64(map, sweet_btn_self + 0xb9c, &sw3);
++	cnt = sweet_btn_ivar(map, slide, sweet_btn_self, 0xb58, &o_cnt);
++	coord = sweet_btn_ivar(map, slide, sweet_btn_self, 0xb5c, &o_coord);
++	asrt = sweet_btn_ivar(map, slide, sweet_btn_self, 0xb60, &o_asrt);
++	acts = sweet_btn_ivar(map, slide, sweet_btn_self, 0xb30, &o_acts);
++	inl = sweet_btn_ivar(map, slide, sweet_btn_self, 0xb24, &o_inl);
+ 	if (coord != 0) {
++		(void)sweet_rd64(map, coord + 0x18, &c18);
+ 		(void)sweet_rd64(map, coord + 0x20, &c20);
+ 		(void)sweet_rd64(map, coord + 0x28, &c28);
++		(void)sweet_rd64(map, coord + 0x30, &c30);
+ 		(void)sweet_rd64(map, coord + 0x38, &c38);
+ 		(void)sweet_rd64(map, coord + 0x40, &c40);
+-		if (c20 != 0) (void)sweet_rd64(map, c20 + 0x10, &w20);
+-		if (c28 != 0) (void)sweet_rd64(map, c28 + 0x10, &w28);
+-		if (c38 != 0) (void)sweet_rd64(map, c38 + 0x10, &w38);
+-		if (c40 != 0) (void)sweet_rd64(map, c40 + 0x10, &w40);
+-	}
+-	printf("SWEET BTN %s: count=%llx asrt=%llx coord=%llx sw=%llx/%llx/%llx c20=%llx:%llx c28=%llx:%llx c38=%llx:%llx c40=%llx:%llx\n",
+-	    why, (unsigned long long)cnt, (unsigned long long)asrt, (unsigned long long)coord,
+-	    (unsigned long long)sw, (unsigned long long)sw2, (unsigned long long)sw3,
+-	    (unsigned long long)c20, (unsigned long long)w20,
+-	    (unsigned long long)c28, (unsigned long long)w28,
+-	    (unsigned long long)c38, (unsigned long long)w38,
+-	    (unsigned long long)c40, (unsigned long long)w40);
++		for (int i = 0; i < 3; i++) {
++			if (c20 != 0) (void)sweet_rd64(map, c20 + setoff[i], &h20[i]);
++			if (c28 != 0) (void)sweet_rd64(map, c28 + setoff[i], &h28[i]);
++			if (c38 != 0) (void)sweet_rd64(map, c38 + setoff[i], &h38[i]);
++			if (c40 != 0) (void)sweet_rd64(map, c40 + setoff[i], &h40[i]);
++		}
++	}
++	printf("SWEET BTN %s: off=%x/%x/%x/%x/%x count=%llx asrt=%llx coord=%llx acts=%llx inl=%llx c18=%llx c20=%llx(%llx,%llx,%llx) c28=%llx(%llx,%llx,%llx) c30=%llx c38=%llx(%llx,%llx,%llx) c40=%llx(%llx,%llx,%llx)\n",
++	    why, (unsigned)o_cnt, (unsigned)o_coord, (unsigned)o_asrt,
++	    (unsigned)o_acts, (unsigned)o_inl,
++	    (unsigned long long)cnt, (unsigned long long)asrt, (unsigned long long)coord,
++	    (unsigned long long)acts, (unsigned long long)inl,
++	    (unsigned long long)c18,
++	    (unsigned long long)c20, (unsigned long long)h20[0], (unsigned long long)h20[1], (unsigned long long)h20[2],
++	    (unsigned long long)c28, (unsigned long long)h28[0], (unsigned long long)h28[1], (unsigned long long)h28[2],
++	    (unsigned long long)c30,
++	    (unsigned long long)c38, (unsigned long long)h38[0], (unsigned long long)h38[1], (unsigned long long)h38[2],
++	    (unsigned long long)c40, (unsigned long long)h40[0], (unsigned long long)h40[1], (unsigned long long)h40[2]);
+ }
+ 
+ static int
+@@ -254,14 +302,14 @@
+ }
+ 
+ static void
+-sweet_btn_dump_sb(const char *why)
++sweet_btn_dump_sb(const char *why, int force)
+ {
+ 	if (sweet_btn_self == 0) {
+ 		return;
+ 	}
+ 	sweet_sb_task_found = TASK_NULL;
+ 	proc_iterate(PROC_ALLPROCLIST, sweet_sb_find_proc, NULL, NULL, NULL);
+-	sweet_btn_dump(sweet_sb_task_found, why);
++	sweet_btn_dump(sweet_sb_task_found, why, force);
+ }
+ 
+ /* 0339: log the user frame-pointer chain (and tid) of the SpringBoard thread
+@@ -326,21 +374,24 @@
+ 	for (unsigned int i = 0; i + 1 < nf; i++) {
+ 		uint64_t lr = lrr[i];
+ 		if (lr >= slide + SWEET_BTN_DOWN_LO && lr < slide + SWEET_BTN_DOWN_HI) {
+-			uint64_t bfp = fpr[i + 1], self = 0, x21 = 0, recog = 0, coord = 0, asrt = 0;
++			uint64_t bfp = fpr[i + 1], self = 0, x21 = 0, recog = 0, coord = 0, asrt = 0, cnt = 0;
++			int32_t o_cnt = 0, o_coord = 0, o_asrt = 0;
+ 			(void)sweet_rd64(map, bfp - 0x10, &self);
+ 			(void)sweet_rd64(map, bfp - 0x18, &x21);
+ 			(void)sweet_rd64(map, bfp - 0x8, &recog);
+ 			if (self != 0) {
+-				(void)sweet_rd64(map, self + 0xb5c, &coord);
+-				(void)sweet_rd64(map, self + 0xb60, &asrt);
++				cnt = sweet_btn_ivar(map, slide, self, 0xb58, &o_cnt);
++				coord = sweet_btn_ivar(map, slide, self, 0xb5c, &o_coord);
++				asrt = sweet_btn_ivar(map, slide, self, 0xb60, &o_asrt);
+ 				if (sweet_btn_self == 0) {
+ 					sweet_btn_self = self;
+ 				}
+ 				sweet_btn_caps++;
+-				printf("SWEET BTN: cap id=0x%x lr=0x%llx self=0x%llx shouldRun=0x%llx recog=0x%llx coord=0x%llx asrt=0x%llx\n",
++				printf("SWEET BTN: cap id=0x%x lr=0x%llx self=0x%llx shouldRun=0x%llx off=%x/%x/%x cnt=%llx coord=0x%llx asrt=0x%llx\n",
+ 				    id, (unsigned long long)(lr - slide), (unsigned long long)self,
+-				    (unsigned long long)x21, (unsigned long long)recog,
+-				    (unsigned long long)coord, (unsigned long long)asrt);
++				    (unsigned long long)x21,
++				    (unsigned)o_cnt, (unsigned)o_coord, (unsigned)o_asrt,
++				    (unsigned long long)cnt, (unsigned long long)coord, (unsigned long long)asrt);
+ 			}
+ 			break;
+ 		}
+@@ -371,7 +422,7 @@
+ 	    (unsigned)hdr->msgh_id, (unsigned)hdr->msgh_size, (unsigned)hdr->msgh_bits);
+ 	if (tag[0] == 's') {
+ 		/* 0341: button/coordinator state on every SpringBoard send */
+-		sweet_btn_dump(current_task(), "sb");
++		sweet_btn_dump(current_task(), "sb", 0);
+ 	}
+ 	/* 0341: only backboardd and SpringBoard self sends get a stack (the
+ 	 * 0xaf2/0xafa storm to -1 used to eat the 120-send budget) */
+@@ -420,8 +471,10 @@
+ 		 * Awareness). tsleep ticks are hz/1000 per ms, min 1 tick. */
+ 		static const int delays_ms[] = { 10, 30, 80, 150 };
+ 		printf("SMPK --- power key %s +0ms\n", tag ? "down" : "up");
++		/* 0343: forced dump before the (slow) sample so the 20 ms throttle and
++		 * the proc_iterate delay do not swallow the key-edge state. */
++		sweet_btn_dump_sb("k0ms", 1);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		sweet_btn_dump_sb("k0ms");
+ 		for (unsigned di = 0; di < sizeof(delays_ms) / sizeof(delays_ms[0]); di++) {
+ 			int ticks = (delays_ms[di] * hz) / 1000;
+ 			if (ticks < 1) {
+@@ -429,12 +482,12 @@
+ 			}
+ 			(void)tsleep((caddr_t)&sweet_sample_kick_waiter, PZERO, "sweetkck", ticks);
+ 			printf("SMPK --- power key %s +%dms\n", tag ? "down" : "up", delays_ms[di]);
+-			proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+ 			{
+ 				char why[16];
+ 				snprintf(why, sizeof(why), "k%dms", delays_ms[di]);
+-				sweet_btn_dump_sb(why);
++				sweet_btn_dump_sb(why, 1);
+ 			}
++			proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+ 		}
+ 	}
+ }
