@@ -1,0 +1,50 @@
+From: cepheus bring-up
+Subject: [PATCH] sweet: 0344 capture buttonDown self from callee frame saved x20/x21
+
+0343 switched the ivar reads to the class ivar offset table but still
+printed ASCII garbage because the probe read buttonDown's own frame.
+In buttonDown's frame, [fp-0x10]/[fp-0x18] are the caller's saved x20/x21
+(the gesture recognizer's values), not self/shouldRun: its prologue stores
+those callee-saved registers before mov x20,x0.  The callee frame whose
+saved LR points into buttonDown: saves buttonDown's x20/x21 at its own
+[fp-0x10]/[fp-0x18], so use fpr[i] (not fpr[i+1]) as bfp and allow the last
+frame to match.  Pure diagnostic, no behavior change.
+---
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -141,11 +141,13 @@
+ /* 0341: SpringBoard lock-button state probe.
+  *
+  * -[SBLockHardwareButton buttonDown:] (unslid 0x1d8cd4150..0x1d8cd439c) keeps
+- * self in x20 and _shouldRunActions in x21 in its frame (fp-0x10 / fp-0x18),
+- * and both the state==1 (down) and state 3..5 (up) branches return early
+- * without doing anything when _shouldRunActions is 0 (cbz w21).  The saved
+- * return address of a callee frame points into buttonDown:, so the caller
+- * frame (*[callee fp]) is buttonDown:'s frame.
++ * self in x20 and _shouldRunActions in x21, and both the state==1 (down) and
++ * state 3..5 (up) branches return early without doing anything when
++ * _shouldRunActions is 0 (cbz w21).  A callee frame's saved return address
++ * points into buttonDown:, and its prologue saves the caller's x20/x21 at
++ * callee_fp-0x10/-0x18 before reusing them, so those slots hold buttonDown:'s
++ * self and _shouldRunActions.  (0344: buttonDown's own frame slots hold the
++ * gesture recognizer's caller x20/x21, not self/shouldRun.)
+  * Remember self the first time a SpringBoard send stack passes through
+  * buttonDown:, then dump the button ivars (+0xb58 press count, +0xb5c
+  * coordinator, +0xb60 active assertion) and the coordinator sets
+@@ -371,10 +373,14 @@
+ 		    (unsigned long long)bt[22], (unsigned long long)bt[23]);
+ 	}
+ 	/* 0341: is any frame returning into SBLockHardwareButton buttonDown:? */
+-	for (unsigned int i = 0; i + 1 < nf; i++) {
++	for (unsigned int i = 0; i < nf; i++) {
+ 		uint64_t lr = lrr[i];
+ 		if (lr >= slide + SWEET_BTN_DOWN_LO && lr < slide + SWEET_BTN_DOWN_HI) {
+-			uint64_t bfp = fpr[i + 1], self = 0, x21 = 0, recog = 0, coord = 0, asrt = 0, cnt = 0;
++			/* 0344: fpr[i] is the callee frame (its saved LR is inside
++			 * buttonDown:); its saved x20/x21 are buttonDown:'s
++			 * self/_shouldRunActions.  fpr[i+1] was buttonDown's own
++			 * frame, whose saved x20 was the gesture recognizer's. */
++			uint64_t bfp = fpr[i], self = 0, x21 = 0, recog = 0, coord = 0, asrt = 0, cnt = 0;
+ 			int32_t o_cnt = 0, o_coord = 0, o_asrt = 0;
+ 			(void)sweet_rd64(map, bfp - 0x10, &self);
+ 			(void)sweet_rd64(map, bfp - 0x18, &x21);
